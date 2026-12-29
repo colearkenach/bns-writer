@@ -18,7 +18,7 @@ import filecache as fc
 import unity_yaml as uy
 
 HERE = Path(__file__).resolve().parent
-CACHE_VERSION = 7    # 6: super events told by their script; 7: events' headline, Unified Names (Dec 2026)
+CACHE_VERSION = 8    # 6: super events told by their script; 7: events' headline, Unified Names; 8: people (Dec 2026)
 
 # The folders under Assets/Resources the index reads, and the design docs it keeps (Docs/Countries/*.md and these).
 ROOTS = ("Paths", "Events", "Decisions", "Wars", "Characters", "Factions", "Countries", "Story", "Dialogue",
@@ -216,6 +216,11 @@ class ProjectIndex:
                 "path_list": ref_name(d.get("characterPathList"), "list"),
             }
         characters = sorted({k for k, _f, _d in raw["character"]})
+        # Everyone a scene can put on the stage, by asset name: leaders and the others (Characters/Non-Leaders)
+        people = {}
+        for k, f, d in raw["character"] + raw["leader"]:
+            people[f.stem] = {"asset": f.stem, "name": d.get("characterName", "") or f.stem, "iso": d.get("countryISO", "") or "",
+                              "leader": k in leaders}
 
         # Paths
         paths = {}
@@ -410,7 +415,7 @@ class ProjectIndex:
                 core_docs[name] = p.read_text(encoding="utf-8", errors="replace")
 
         return {
-            "leaders": leaders, "characters": characters, "paths": paths, "path_lists": path_lists, "events": events,
+            "leaders": leaders, "characters": characters, "people": people, "paths": paths, "path_lists": path_lists, "events": events,
             "decisions": decisions, "wars": wars, "factions": factions, "countries": countries, "unified": unified,
             "variables": variables, "categories": categories, "yarn_files": yarn_files, "nodes": nodes,
             "docs": docs, "core_docs": core_docs, "problems": problems,
@@ -581,20 +586,29 @@ class ProjectIndex:
             elif hit_table:
                 out.append((fname[:-3], text.strip()))
         if not out and name:
+            # By name, whole: the note's title (up to " - ") has to be the country's name or part of it. Comparing first
+            # words alone gave Britain the American civil war, and every Reichskommissariat all the others (Dec 2026).
+            alias = {"US": "United States", "DE": "Germany", "JP": "Japan", "BR": "Burgundy", "IT": "Italy", "UK": "Britain",
+                     "FR": "French State", "CH": "China"}.get(base, "")
             for fname, text in self.docs.items():
-                if fname.lower().startswith(name.lower().split(" ")[0]):
+                topic = fname[:-3].split(" - ")[0].lower()
+                if topic == alias.lower() or (topic not in ("minor", "breakaway trees") and
+                                              re.search(rf"(?<!\w){re.escape(topic)}(?!\w)", name.lower())):
                     out.append((fname[:-3], text.strip()))
-        # The older countries are described in Leaders.md / TNO_Port.md
-        if not out:
-            words = [w for w in {name, {"US": "United States", "DE": "Germany", "JP": "Japan", "BR": "Burgundy",
-                                         "IT": "Italy", "UK": "Britain", "FR": "French State"}.get(base, "")} if w]
-            for doc in ("Leaders.md", "TNO_Port.md"):
-                text = self.core_docs.get(doc, "")
-                for s in re.split(r"(?m)^(?=#{2,3} )", text):
-                    head = s.splitlines()[0] if s.strip() else ""
-                    if any(w.lower() in head.lower() for w in words):
-                        out.append((f"{doc[:-3]}: {head.lstrip('#').strip()}", s.strip()))
+            out.sort(key=lambda t: "(Pulp)" in t[0])
         return out
+
+    def leader_notes(self, asset: str, name: str, limit: int = 3000) -> str:
+        """The sections of the design notes that are about one leader (their name or asset is in the heading), without
+        the tables."""
+        last = re.escape(name.split()[-1]) if name.split() and len(name.split()[-1]) > 3 else re.escape(asset)
+        out = []
+        for text in self.docs.values():
+            for s in re.split(r"(?m)^(?=#{2,4} )", text):
+                head = s.split("\n", 1)[0]
+                if re.search(rf"(?<!\w)(?:{last}|{re.escape(asset)})(?!\w)", head):
+                    out.append(re.sub(r"\n{3,}", "\n\n", re.sub(r"(?m)^\s*\|.*\n?", "", s)).strip())
+        return "\n\n".join(out)[:limit]
 
     def node_text(self, title: str) -> str | None:
         n = self.nodes.get(title)

@@ -25,6 +25,8 @@ from project_index import ProjectIndex, split_nodes
 CMD_LINE = re.compile(r"^\s*<<.*>>\s*$")
 MECH = re.compile(r"^\s*<<\s*(set_flag|clear_flag|add_counter|set_counter|war_progress|end_war|end_game|trigger_event|"
                   r"battle|jump|stop)\b")
+# Commands that only show something, or that go with the text around them. Any other command in a lead does something in the game.
+SHOWS = re.compile(r"^\s*<<\s*(if|elseif|else|endif|show_portrait|hide_portrait|wait|fade_in|fade_out|play_sfx|play_bgm|stop_bgm)\b")
 SPEAKER = re.compile(r"^(\s*)([^:<>#\[\]{}]{1,60}?):\s+(.*)$")
 
 
@@ -104,13 +106,72 @@ def speaker_map(ix: ProjectIndex, portraits: list[str], iso: str) -> tuple[dict,
 def fix_speaker(label: str, exact: dict, cands: list) -> str:
     if label.lower() in exact or label == "Dev Note":
         return exact.get(label.lower(), label)
-    words = set(re.findall(r"[\w'’-]+", label.lower())) - {"f", "j", "the", "president", "mr", "senator", "general"}
+    short = {"dick": "richard", "jack": "john", "bobby": "robert", "bob": "robert"}
+    words = {short.get(w, w) if len(label.split()) > 1 else w for w in re.findall(r"[\w'\u2019-]+", label.lower())} - {
+        "f", "j", "the", "president", "mr", "senator", "general"}
     if not words:
         return label
     hits = [c for c in cands if words <= c[1]]
     if len(hits) > 1:
         hits = [c for c in hits if c[2]] or hits
+    if not hits and len(label.split()) == 2:
+        # "Richard Colson": somebody's first name with somebody else's surname. The surname counts.
+        first, last = label.lower().split()
+        hits = [c for c in cands if c[2] and c[0].lower().split()[-1] == last] if any(
+            c[2] and c[0].lower().split()[0] == first for c in cands) else []
+    if not hits and len(label) >= 8:
+        import difflib                              # "Kishi Nobususe"
+        near = difflib.get_close_matches(label.lower(), [c[0].lower() for c in cands if c[2]], 1, 0.88)
+        hits = [c for c in cands if near and c[0].lower() == near[0]][:1]
     return hits[0][0] if len(hits) == 1 else label
+
+
+def stranded(line: str, before: str) -> str:
+    """The second half of a long sentence whose first half was written again and now ends by itself: "and he'd sat there" -> "He'd sat there"."""
+    m = re.match(r"^(\s*(?:[^\s:<>][^:<>]{0,60}?:\s+)?)(?:(?:and|but|so|then),? )?([a-z])(.*)$", line)
+    if not m or re.match(r"^\s*(?:<<|->|//)", line) or not re.search(r"[.!?][\"')\u201d]*\s*$", before or ""):
+        return line
+    return m.group(1) + m.group(2).upper() + m.group(3)
+
+
+ASIDE = re.compile(r"(?<=[.!?])\s+((?:He|She) said (?:it|that|this) (?:without|like|the way|as if|as though|quietly|slowly|flatly|flat|softly|with)\b.*)$")
+STAGE = re.compile(r"^(?:He|She|[A-Z][\w'\u2019-]+(?: [A-Z][\w'\u2019-]+)?) (?:sat|stood|leaned|walked|looked|turned|pulled|pushed|nodded|crossed|picked|reached)\b")
+
+
+def stage_line(text: str) -> bool:
+    """Narration that got somebody's name in front ("Lyndon B. Johnson: Seigenthaler sat in the chair across from the desk")."""
+    return bool(STAGE.match(text)) and not re.search(r"\b(?:I|you|we|me|my|us|our|your)\b|\?|'(?:m|ll|re|ve)\b", text, re.I)
+
+
+SELF_TALK = re.compile(r"^\W*(?:wait|okay|ok|sorry|note|hmm|actually|let me|i (?:have been|was|am|will|need to|should)|i['\u2019](?:m|ll|ve)|here (?:is|are)|"
+                       r"as (?:requested|instructed))\b.*\b(?:write|writing|written|rewrite|restart|start over|scene|prompt|instructions?|numbered)\b", re.I)
+
+
+def self_talk(line: str) -> bool:
+    """The model talking about its task instead of telling the scene ("Wait, I have been asked to write ONLY...")."""
+    s = line.strip()
+    return bool(SELF_TALK.match(s)) and not SPEAKER.match(s) and not s.startswith(("<<", "->", "//", "Dev Note"))
+
+
+def counted(text: str, n: int) -> str:
+    """A reply in numbered lines ("7| Richard Nixon: ..."; the first number stands in the prefill) -> the lines alone, at
+    most n, without one that broke off in the middle."""
+    rows = []
+    for l in text.replace("\r\n", "\n").split("\n"):
+        bare = re.sub(r"^\s*(?:LINE\s*)?\d{1,2}\s*[|.)]\s*", "", l).rstrip()
+        if bare == l.rstrip() and rows and re.match(r"\s*[a-z]", bare) and re.search(r"[\w,'\u2019]$", rows[-1]):
+            rows[-1] += " " + bare.strip()              # one line that came over two
+        else:
+            rows.append(bare)
+    end = next((i for i, l in enumerate(rows) if l.strip().upper() == "END"), None)
+    whole = end is not None or text.endswith("\n")
+    rows = [l for l in rows[:end] if l.strip()]
+    if rows and not whole and not re.search(r"[.!?\u2026\"\u201d\u2019')\-\u2014]$", rows[-1].strip()):
+        rows.pop()
+    slip = [i for i, l in enumerate(rows) if self_talk(l)]
+    if slip:                                   # it started over: what comes after counts, when there is enough of it
+        rows = rows[slip[-1] + 1:] if len(rows) - slip[-1] > 4 else rows[:slip[0]]
+    return "\n".join(rows[:n]) + "\n"
 
 
 ODD_CMD = re.compile(r"[<«《‹〈]{1,2}\s*(?:set_flag|clear_flag|add_counter|set_counter|war_progress|end_war|end_game|"
@@ -126,6 +187,7 @@ _PARTICLES = {"de", "von", "van", "der", "da", "del", "di", "y", "al", "bin", "i
 def looks_like_name(label: str) -> bool:
     """'Senator Fulbright', 'Robert McNamara', 'Abd al-Karim Qasim', 'Carlo Alberto dalla Chiesa' (yes); 'An aide',
     'It's 5', 'Nixon made the hardest choice of all' (no). Narration with a colon fails this and gets a dash."""
+    label = re.sub(r"\b(of|for) the (?=[A-Z])", r"of ", re.sub(r"\bfor (?=[A-Z])", "of ", label))    # Vice-Minister of the Navy, Minister for War
     words = [w.strip("'\u2019\"") for w in label.replace(".", " ").split()]
     words = [w for w in words if w]
     if not words or words[0].lower() in _NOT_NAME or any(ch.isdigit() for ch in label):
@@ -190,7 +252,7 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
-def box_lines(text: str, max_chars: int = 240) -> list[str]:
+def box_lines(text: str, max_chars: int = 240, sentences_each: int = 2) -> list[str]:
     """One long line of prose -> lines of one or two sentences (each line is a text box in game)."""
     if len(text) <= max_chars:
         return [text]
@@ -206,7 +268,7 @@ def box_lines(text: str, max_chars: int = 240) -> list[str]:
             s = s[cut:].lstrip()
         sentences.append(s)
     for s in sentences:
-        if cur and (len(cur) + 1 + len(s) > max_chars or cur.count(". ") + cur.count("? ") + cur.count("! ") >= 1):
+        if cur and (len(cur) + 1 + len(s) > max_chars or cur.count(". ") + cur.count("? ") + cur.count("! ") >= sentences_each - 1):
             out.append(cur)
             cur = s
         else:
@@ -246,8 +308,12 @@ def split_inline_speakers(s: str, exact: dict, cands: list) -> list[str]:
     return [x for x in out if x]
 
 
-def tidy_prose(lines: list[str], indent: str, exact: dict, cands: list) -> tuple[list[str], list[str]]:
-    """Prose lines (no commands) -> clean text boxes at the given indent. Returns (lines, notes)."""
+NARRATION_LABEL = re.compile(r"^(?:[\[(](?:narration|narrator)[\])]\s*[:.\u2013\u2014-]*\s*|(?:narration|narrator)\s*(?:[:.\u2013\u2014-]+\s*|$))", re.I)
+
+
+def tidy_prose(lines: list[str], indent: str, exact: dict, cands: list, box: int = 240) -> tuple[list[str], list[str]]:
+    """Prose lines (no commands) -> clean text boxes at the given indent. Returns (lines, notes). box: the most characters a
+    box of narration holds (the narration style writes longer ones, of up to four sentences)."""
     out, notes = [], []
     for raw in lines:
         s = raw.strip()
@@ -256,16 +322,34 @@ def tidy_prose(lines: list[str], indent: str, exact: dict, cands: list) -> tuple
         s = re.sub(r"\s*#line:\w+", "", s)
         s = ODD_CMD.sub("", s).strip()       # commands the model wrote in other brackets (《add_counter X 5》)
         s = re.sub(r"\*\*?([^*\n]+?)\*\*?", r"\1", s)    # markdown emphasis shows literally in game
+        s = NARRATION_LABEL.sub("", s)       # "Narration: He sat down." would be said by somebody called Narration
         if not s:
             continue
         s = s.replace("[", "(").replace("]", ")").replace("{", "(").replace("}", ")")
         pieces = split_inline_speakers(s, exact, cands)
         if len(pieces) > 1 or (pieces and pieces[0] != s):
-            more, n = tidy_prose(pieces, indent, exact, cands)
+            more, n = tidy_prose(pieces, indent, exact, cands, box)
             out += more
             notes += n
             continue
+        if re.match(r"^[A-Z][^:<>]{1,50}:$", s) and len(s.split()) <= 5:
+            continue                          # a name with nothing said (the model stopped there)
+        # "Ota Kenji (Foreign Ministry, first secretary): ...": the name alone is the speaker
+        s = re.sub(r"^([A-Z][^:()<>]{1,50}?)\s*\([^()]{1,80}\)\s*:\s+", r"\1: ", s)
+        # "Theodore Sorensen, without looking up: ...": he says it all the same
+        by = re.match(r"^([A-Z][^:,()<>]{1,40}), [a-z][^:<>]{1,60}:\s+", s)
+        if by and fix_speaker(by.group(1), exact, cands).lower() in exact:
+            s = f"{by.group(1)}: {s[by.end():]}"
         m = SPEAKER.match(s)
+        if m and len(m.group(2).split()) <= 5 and stage_line(m.group(3)):
+            s, m = m.group(3), None
+        aside = ASIDE.search(s) if m else None
+        if aside:                             # narration at the end of what somebody says gets a line of its own
+            for half in (s[:aside.start()], aside.group(1)):
+                more, n = tidy_prose([half], indent, exact, cands, box)
+                out += more
+                notes += n
+            continue
         if m and len(m.group(2).split()) <= 5:
             label = m.group(2).strip()
             fixed = fix_speaker(label, exact, cands)
@@ -278,7 +362,7 @@ def tidy_prose(lines: list[str], indent: str, exact: dict, cands: list) -> tuple
         if m:
             # A colon in narration: Yarn would read the text before it as a speaker.
             s = f"{m.group(2)} - {m.group(3)}"
-        for piece in box_lines(s):
+        for piece in box_lines(s, box, 4 if box > 240 else 2):
             out.append(f"{indent}{piece}")
     return out, notes
 
@@ -613,9 +697,20 @@ def drop_empty_ifs(lines: list[str]) -> list[str]:
     return out
 
 
+def around(orig: list[str], lines: list[str]) -> list[str]:
+    """New lines between the commands of the original lead: its opening ones (portraits) in front, its mechanics (rare) behind."""
+    head = []
+    for l in orig:
+        if not CMD_LINE.match(l):
+            break
+        head.append(l.strip())
+    rest = [l.rstrip() for l in orig[len(head):] if CMD_LINE.match(l)]
+    return head + lines + (rest if any(MECH.match(l) or not SHOWS.match(l) for l in rest) else [])
+
+
 def build_part(model: Part, orig: Part, *, first: bool, allow_new: bool, exact: dict, cands: list,
                label: str, prefix: str = "", taken: set | None = None,
-               planned: list | None = None) -> tuple[Built, list[str]]:
+               planned: list | None = None, box: int = 240) -> tuple[Built, list[str]]:
     """planned: new options planned from the brief (Option with its commands in body); they come after the original
     options, with the model's wording when it wrote them, and are put back with the planned wording when it didn't."""
     notes: list[str] = []
@@ -639,7 +734,7 @@ def build_part(model: Part, orig: Part, *, first: bool, allow_new: bool, exact: 
                         r"stop_bgm)\b", s):
                 body.append(s)
             continue
-        p, n = tidy_prose([l], "", exact, cands)
+        p, n = tidy_prose([l], "", exact, cands, box)
         notes += n
         body += p
     opens = sum(1 for s in body if re.match(r"<<\s*if\b", s))
@@ -654,7 +749,7 @@ def build_part(model: Part, orig: Part, *, first: bool, allow_new: bool, exact: 
     b.lead += body
     # Mechanics in the original lead (rare): keep them, with the <<if>> lines around them, exactly as they were.
     rest = [l.rstrip() for l in orig.lead[len(head) if first else 0:] if CMD_LINE.match(l)]
-    if any(MECH.match(l) for l in rest):
+    if any(MECH.match(l) or not SHOWS.match(l) for l in rest):          # not only MECH: <<council_course reform 10>> got lost
         b.lead += rest
     # Options: the original ones, then the planned new ones
     planned = list(planned or [])

@@ -8,6 +8,7 @@ new .asset and .meta (a fresh guid) in the right folder; Unity imports both.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import re
 import uuid
 from pathlib import Path
@@ -28,6 +29,66 @@ _GUID = re.compile(r"^guid:\s*([0-9a-f]{32})", re.M)
 _REF = re.compile(r"\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-f]{32}))?")
 PLACEHOLDER = "Art/CountryLeaders/ZZ_Unknown.png"
 PORTRAIT_DIRS = ("CountryLeaders", "CountryCharacters")
+
+
+REAL_VALUES = ("real", "fictional", "unsure")
+_REAL_CACHE: dict = {}
+
+
+def real_file(ws) -> Path:
+    return Path(ws.drafts_dir) / "real_people.json"
+
+
+def real_people(ws) -> dict:
+    """{asset name: {"is": "real" / "fictional" / "unsure", "guess": True while nobody has checked it}} from
+    WriterDrafts/real_people.json (Dec 2026): whether a character was a real person, so the designer knows whether
+    there are photos of them to look up. First filled in by Claude from names and descriptions; the Characters tab
+    corrects it. {} when there is no file (the hosted page doesn't load it)."""
+    f = real_file(ws)
+    try:
+        st = f.stat()
+    except OSError:
+        return {}
+    stamp = (str(f), st.st_mtime_ns, st.st_size)
+    if _REAL_CACHE.get("stamp") != stamp:
+        try:
+            people = json.loads(f.read_text(encoding="utf-8")).get("people") or {}
+        except (OSError, ValueError, AttributeError):
+            people = {}
+        _REAL_CACHE.update(stamp=stamp, people=people)
+    return _REAL_CACHE["people"]
+
+
+def real_of(ws, asset: str) -> dict:
+    return real_people(ws).get(asset) or {}
+
+
+def set_real(ws, asset: str, value: str) -> dict:
+    """Marks a character (by asset name) as a real person, not one, or not sure ("" removes the mark)."""
+    if value not in REAL_VALUES and value != "":
+        raise CharacterError(f"unknown mark {value!r}")
+    if not NAME_RE.match(asset or ""):
+        raise CharacterError(f"'{asset}' isn't an asset name")
+    f = real_file(ws)
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc = {}
+    people = dict(doc.get("people") or {})
+    if value:
+        people[asset] = {"is": value, "guess": False}
+    else:
+        people.pop(asset, None)
+    doc = {"about": REAL_ABOUT, "people": dict(sorted(people.items(), key=lambda kv: kv[0].lower()))}
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    _REAL_CACHE.clear()
+    return people.get(asset) or {}
+
+
+REAL_ABOUT = ("Whether each character (by asset name) was a real person: real, fictional (invented for the game or "
+              "borrowed from other fiction) or unsure. guess: true is Claude's guess from the name and description; the "
+              "B&S Writer's Characters tab sets guess: false when you mark one.")
 
 
 class CharacterError(ValueError):

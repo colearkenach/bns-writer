@@ -8,49 +8,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import yarn_commands as YC
 from project_index import ProjectIndex, split_nodes
 
-# command -> (min args, max args, arg kinds)
-COMMANDS = {
-    "show_portrait": (2, 2, ("slot", "portrait")),
-    "hide_portrait": (1, 1, ("slot_all",)),
-    "clear_portraits": (0, 0, ()),
-    "set_background": (1, 1, ("any",)),
-    "clear_background": (0, 0, ()),
-    "fade_out": (0, 1, ("number",)),
-    "fade_in": (0, 1, ("number",)),
-    "play_bgm": (1, 3, ("any", "number", "number")),
-    "stop_bgm": (0, 1, ("number",)),
-    "play_sfx": (1, 2, ("any", "number")),
-    "wait": (1, 1, ("number",)),
-    "battle": (2, 5, ("iso", "battle", "any", "number", "war")),
-    "set_flag": (1, 2, ("flag", "bool")),
-    "clear_flag": (1, 1, ("flag",)),
-    "add_counter": (2, 2, ("counter", "int")),
-    "set_counter": (2, 2, ("counter", "int")),
-    "war_progress": (3, 3, ("war", "side", "int")),
-    "end_war": (2, 2, ("war", "side")),
-    "end_game": (0, 2, ("any", "any")),
-    "trigger_event": (1, 2, ("event", "bool")),
-    # game commands added with the Congress, Ledger and Ringi panels (Dec 2026)
-    "introduce_bill": (1, 2, ("any", "any")),
-    "ledger_bloc": (2, 2, ("any", "number")),
-    "ledger_pool": (2, 2, ("any", "number")),
-    "sphere_card": (3, 3, ("iso", "any", "number")),
-    "imperial_withdraw": (1, 1, ("int",)),
-    "reveal_plot": (0, 0, ()),
-    "reveal_underground": (0, 0, ()),
-    # Yarn built-ins
-    "jump": (1, 1, ("node",)),
-    "stop": (0, 0, ()),
-}
 FLOW = {"if", "elseif", "else", "endif", "set", "declare", "local", "once", "endonce"}
 MECHANICS = {"set_flag", "clear_flag", "add_counter", "set_counter", "war_progress", "end_war", "end_game",
-             "introduce_bill", "ledger_bloc", "ledger_pool", "sphere_card", "imperial_withdraw", "reveal_plot",
-             "reveal_underground",
+             "set_fate", "introduce_bill", "ledger_bloc", "ledger_pool", "sphere_card", "imperial_withdraw", "reveal_plot",
+             "reveal_underground", "council_motion", "council_course", "council_goodwill", "council_resolve", "realm_region",
+             "diarchy_propose", "diarchy_strain", "diarchy_standing", "land_hold", "land_mark", "kt_fleet",
              "trigger_event", "battle", "jump", "stop"}
-FUNCTIONS = {"flag": "flag", "counter": "counter", "path_completed": "path", "event_fired": "event", "turn": None,
-             "war_active": "war", "war_ended": "war", "at_war": "iso", "at_war_with": "iso"}
+# The commands and functions themselves come from the game's scripts (yarn_commands.py).
 BATTLE_TYPES = {"assault", "landing", "urban", "breakthrough", "hold", "raid"}
 CMD_RE = re.compile(r"^(\s*)<<\s*(\w+)\s*(.*?)\s*>>\s*(#.*)?$")
 def _misread(line: str, ix=None) -> str | None:
@@ -90,7 +57,10 @@ def check_scene_body(body: str, ix: ProjectIndex, *, start_line: int = 1, title:
     opt_indents: list[int] = []
     lines = body.replace("\r\n", "\n").split("\n")
     known_nodes = set(ix.nodes) | (extra_nodes or set())
-    leader_names = {n.lower() for n in ix.leader_names}
+    commands = YC.load(ix.assets)["commands"]
+    # Everyone the scene puts on the stage somewhere: "Kennedy" is still John F. Kennedy after someone took his side.
+    staged = {f"{i}": a for i, a in enumerate(re.findall(r"<<\s*show_portrait\s+\S+\s+\"?(\w+)", body))}
+    strangers: dict[str, list] = {}          # speakers who aren't characters in the game -> [first line, how many lines]
     last_option_indent = None
     for k, raw in enumerate(lines):
         ln = start_line + k
@@ -109,7 +79,7 @@ def check_scene_body(body: str, ix: ProjectIndex, *, start_line: int = 1, title:
             P("error", ln, "a command must be on its own line and end with >>")
             continue
         if m:
-            _check_command(m.group(2), m.group(3), ln, ix, P, slots, depth_if, known_nodes, draft_flags or set())
+            _check_command(m.group(2), m.group(3), ln, ix, P, slots, depth_if, known_nodes, draft_flags or set(), commands)
             continue
         if s.startswith("->"):
             text = s[2:].strip()
@@ -120,6 +90,9 @@ def check_scene_body(body: str, ix: ProjectIndex, *, start_line: int = 1, title:
                 P("warning", ln, f"Yarn reads '{who[:40]}' as a speaker's name in this option (the text before a colon). "
                   "Rephrase without the colon (write a time out: 'five-thirty'); it can't be escaped")
             _check_text(text, ln, P, option=True)
+            cond = re.search(r"<<\s*if\b(.*?)>>", text)            # -> Option <<if ...>>: only offered when it's true
+            if cond:
+                _check_expression(cond.group(1), ln, ix, P)
             last_option_indent = indent
             continue
         if last_option_indent is not None and indent <= last_option_indent and not s.startswith("->"):
@@ -144,16 +117,91 @@ def check_scene_body(body: str, ix: ProjectIndex, *, start_line: int = 1, title:
             if who == "Dev Note":
                 continue
             # (A colon Yarn would misread is reported above, by _misread.)
-            if who.lower() not in leader_names:
-                P("note", ln, f"speaker '{who}' is not a leader's name: fine for a minor character, but no portrait "
-                  "is highlighted for them")
+            if not known_speaker(who, ix, staged):
+                strangers.setdefault(who, [ln, 0])[1] += 1
+    _check_world(lines, start_line, title, ix, P)
+    for who, (ln, n) in strangers.items():
+        near = near_people(who, ix, title)
+        P("note", ln, f"'{who}'{f' ({n} lines)' if n > 1 else ''} isn't a character in the game (Leader or Non-leader): fine for a "
+          "minor part, who is only a name on the text box" + (f". Did you mean {' or '.join(near)}?" if near else ""))
     if depth_if:
-        P("error", start_line + depth_if[-1], "<<if>> without <<endif>>")
+        P("error", depth_if[-1], "<<if>> without <<endif>>")
     return probs
 
 
+def _same_person(name: str, label: str) -> bool:
+    """Whether the game lights up the portrait of `name` when `label` speaks (VNDialogueView.IsSpeaker): one name is in
+    the other, whatever the case."""
+    a, b = name.strip().lower(), label.strip().lower()
+    return bool(a and b) and (a in b or b in a)
+
+
+def known_speaker(label: str, ix: ProjectIndex, slots: dict) -> bool:
+    """A leader's or non-leader's full name, or whoever is on the stage under a shorter one ('Rusk' for US_Rusk)."""
+    names = _names(ix)
+    if label.strip().lower() in names:
+        return True
+    return any(_same_person(ix.people.get(a, {}).get("name", ""), label) for a in slots.values())
+
+
+_NAMES: dict = {}
+
+
+def _names(ix: ProjectIndex) -> dict[str, list]:
+    """Lower-case name -> the characters called that."""
+    if _NAMES.get("ix") is not ix:
+        by: dict[str, list] = {}
+        for p in ix.people.values():
+            by.setdefault(p["name"].strip().lower(), []).append(p)
+        _NAMES.update(ix=ix, by=by)
+    return _NAMES["by"]
+
+
+_TITLES = {"president", "vice", "secretary", "senator", "general", "governor", "admiral", "colonel", "major", "captain", "marshal",
+           "minister", "prime", "mr", "mrs", "ms", "dr", "sir", "lord", "king", "queen", "prince", "comrade", "chairman", "the",
+           "of", "de", "von", "van"}
+
+
+def near_people(label: str, ix: ProjectIndex, title: str = "") -> list[str]:
+    """'Name (ASSET)' of up to two characters a speaker label may stand for: the ones of the scene's country (the ISO its
+    title starts with) whose name has all of its words, titles aside."""
+    words = {w for w in re.findall(r"[^\W\d_]+", label.lower()) if w not in _TITLES and len(w) > 2}
+    if not words:
+        return []
+    iso = title.split("_")[0]
+    hits = [p for p in ix.people.values() if words <= set(re.findall(r"[^\W\d_]+", p["name"].lower()))]
+    home = [p for p in hits if p["asset"].split("_")[0] == iso or p["iso"].split("_")[0] == iso]
+    hits = home or hits
+    return [f"{p['name']} ({p['asset']})" for p in hits] if len(hits) <= 2 else []
+
+
+def _check_world(lines: list[str], start: int, title: str, ix, P) -> None:
+    """Real history that isn't true in the game (guide/not_here.txt, at the scene's date), and a scene that leans on the
+    local model's stock phrases (one note for the whole scene: now and then they are fine)."""
+    import guide as G
+    turn, iso = G.scene_turn(ix, title), G.scene_iso(ix, title)
+    words, hits = 0, []
+    for k, raw in enumerate(lines):
+        s = raw.strip()
+        if not s or s.startswith(("//", "<<", "===", "Dev Note:")):
+            continue
+        text = re.sub(r"\s*<<.*$", "", s[2:].strip() if s.startswith("->") else s)
+        for word, truth in G.trap_hits(text, turn, iso):
+            P("warning", start + k, f"'{word}' is real history, not this world ({G.month(turn)}): {truth}")
+        if not s.startswith("->"):
+            words += len(text.split())
+            hits += [(start + k, name) for name in G.stock_hits(text)]
+    if words >= 150 and len(hits) >= 4 and len(hits) * 10000 / words > G.STOCK_LIMIT:
+        often = {}
+        for ln, name in hits:
+            often.setdefault(name, []).append(ln)
+        top = sorted(often.items(), key=lambda x: -len(x[1]))[:5]
+        P("note", hits[0][0], f"style: {len(hits)} stock phrases in {words} words (good scenes have about {max(1, round(words * 20 / 10000))}). "
+          "Most used: " + "; ".join(f"{n} (line{'s' if len(l) > 1 else ''} {', '.join(map(str, l[:4]))})" for n, l in top))
+
+
 def _check_text(s: str, ln: int, P, option: bool = False) -> None:
-    body = re.sub(r"<<.*?>>", "", s)
+    body = re.sub(r"\s*#line:\w+", "", re.sub(r"<<.*?>>", "", s))       # (#line: has a message of its own)
     if re.search(r"[{}]", body):
         P("error", ln, "{ } in text: Yarn reads braces as an expression. Remove them")
     if re.search(r"[\[\]]", body):
@@ -166,7 +214,7 @@ def _check_text(s: str, ln: int, P, option: bool = False) -> None:
         P("warning", ln, "markdown formatting (** or headings) shows up literally in game")
 
 
-def _check_command(cmd: str, rest: str, ln: int, ix: ProjectIndex, P, slots, depth_if, known_nodes, draft_flags):
+def _check_command(cmd: str, rest: str, ln: int, ix: ProjectIndex, P, slots, depth_if, known_nodes, draft_flags, commands):
     if cmd in FLOW:
         if cmd == "if":
             depth_if.append(ln)
@@ -183,35 +231,48 @@ def _check_command(cmd: str, rest: str, ln: int, ix: ProjectIndex, P, slots, dep
             else:
                 depth_if.pop()
         return
-    spec = COMMANDS.get(cmd)
+    spec = commands.get(cmd)
     if not spec:
-        P("error", ln, f"unknown command <<{cmd}>> (the game has: {', '.join(sorted(COMMANDS))})")
+        import difflib
+        near = difflib.get_close_matches(cmd, commands, 1, 0.75)
+        P("error", ln, f"unknown command <<{cmd}>>" + (f": did you mean <<{near[0]}>>?" if near else
+                                                       f" (the game has: {', '.join(sorted(commands))})"))
         return
     args = _args(rest)
-    lo, hi, kinds = spec
+    lo, hi = sum(1 for a in spec["args"] if not a["optional"]), len(spec["args"])
     if not lo <= len(args) <= hi:
         want = str(lo) if lo == hi else f"{lo}-{hi}"
-        P("error", ln, f"<<{cmd}>> takes {want} argument(s), got {len(args)}")
-    for a, kind in zip(args, kinds):
-        _check_arg(cmd, a, kind, ln, ix, P, known_nodes, draft_flags)
+        P("error", ln, f"<<{cmd}>> takes {want} argument(s)" + (f" ({', '.join(a['name'] for a in spec['args'])})" if hi else "")
+          + f", got {len(args)}")
+    for a, arg in zip(args, spec["args"]):
+        if arg["kind"] == "choice":
+            if a.lower() not in [c.lower() for c in arg["choices"]]:
+                P("error", ln, f"<<{cmd}>>: {arg['name']} '{a}' (use {', '.join(arg['choices'])})")
+        else:
+            _check_arg(cmd, a, arg["kind"], ln, ix, P, known_nodes, draft_flags, args[0])
     if cmd == "show_portrait" and len(args) == 2:
         slots[args[0].lower()] = args[1]
+    elif cmd == "clear_portraits" or (cmd == "hide_portrait" and args and args[0].lower() == "all"):
+        slots.clear()
+    elif cmd == "hide_portrait" and args:
+        slots.pop(args[0].lower(), None)
 
 
-def _check_arg(cmd, a, kind, ln, ix: ProjectIndex, P, known_nodes, draft_flags):
+def _check_arg(cmd, a, kind, ln, ix: ProjectIndex, P, known_nodes, draft_flags, war: str = ""):
+    sides = len((ix.wars.get(war) or {}).get("sides") or [])
     if kind == "slot" and a.lower() not in ("left", "right", "1", "2"):
         P("error", ln, f"<<{cmd}>>: slot '{a}' (use left or right)")
     elif kind == "slot_all" and a.lower() not in ("left", "right", "1", "2", "all"):
         P("error", ln, f"<<{cmd}>>: slot '{a}' (use left, right or all)")
     elif kind == "portrait" and a not in ix.portrait_names:
         guess = [n for n in ix.leader_by_asset if n.lower().endswith(a.lower().split("_")[-1].lower())][:3]
-        P("error", ln, f"<<show_portrait>>: no character asset '{a}'" + (f" (did you mean {', '.join(guess)}?)" if guess else
+        P("error", ln, f"<<{cmd}>>: no character asset '{a}'" + (f" (did you mean {', '.join(guess)}?)" if guess else
                                                                          " (use a leader asset name, e.g. TR_Inonu)"))
     elif kind in ("int", "side"):
         if not re.match(r"^[+-]?\d+$", a):
             P("error", ln, f"<<{cmd}>>: '{a}' should be a whole number")
-        elif kind == "side" and a not in ("0", "1", "2", "3"):
-            P("warning", ln, f"<<{cmd}>>: side {a}? (wars usually have sides 0 and 1)")
+        elif kind == "side" and not (cmd == "end_war" and a == "-1") and not 0 <= int(a) < max(2, sides):
+            P("warning", ln, f"<<{cmd}>>: side {a}? (" + (f"{war} has sides 0 to {sides - 1})" if sides else "wars usually have sides 0 and 1)"))
     elif kind == "number" and not re.match(r"^[+-]?\d+(\.\d+)?$", a):
         P("error", ln, f"<<{cmd}>>: '{a}' should be a number")
     elif kind == "bool" and a.lower() not in ("true", "false"):
@@ -219,7 +280,7 @@ def _check_arg(cmd, a, kind, ln, ix: ProjectIndex, P, known_nodes, draft_flags):
     elif kind == "war" and a and a not in ix.wars:
         P("error", ln, f"<<{cmd}>>: no war '{a}'")
     elif kind == "event" and a not in ix.events:
-        P("warning", ln, f"<<{cmd}>>: no event '{a}' in the project (fine if a draft adds it)")
+        P("warning", ln, f"<<{cmd}>>: no event '{a}' in the project" + (_event_hint(a, ix) or " (fine if a draft adds it)"))
     elif kind == "node" and a not in known_nodes:
         P("error", ln, f"<<jump>>: no node '{a}'")
     elif kind == "iso" and a not in ix.isos:
@@ -240,6 +301,13 @@ def _check_arg(cmd, a, kind, ln, ix: ProjectIndex, P, known_nodes, draft_flags):
             P("note", ln, f"new flag {a}: the build registers it; nothing reads it yet")
 
 
+def _event_hint(name: str, ix: ProjectIndex) -> str:
+    """An event that is now called something else: 'FallSchwarz' is DE_FallSchwarz (the game looks for the exact name)."""
+    low = name.lower()
+    near = [e for e in ix.events if e.lower().split("_", 1)[-1] == low or e.lower() == low.split("_", 1)[-1]][:2]
+    return f": did you mean {' or '.join(near)}?" if near else ""
+
+
 YARN_WORDS = {"and", "or", "not", "is", "eq", "neq", "gt", "lt", "lte", "gte", "xor", "true", "false", "null"}
 
 
@@ -254,15 +322,21 @@ def _check_expression(expr: str, ln: int, ix: ProjectIndex, P) -> None:
           "<<if flag(\"KEY\")>>, <<if counter(\"KEY\") >= 3>>, <<if not event_fired(\"ID\")>>")
     if not expr.strip():
         P("error", ln, "<<if>> without a condition")
+    functions = YC.load(ix.assets)["functions"]
     for fn, arg in re.findall(r"(\w+)\s*\(\s*\"?([^\")]*)\"?\s*(?:,[^)]*)?\)", expr):
-        kind = FUNCTIONS.get(fn)
-        if fn not in FUNCTIONS:
-            P("error", ln, f"unknown function {fn}() (the game has: {', '.join(sorted(FUNCTIONS))})")
+        if fn not in functions:
+            if fn not in YC.YARN_FUNCTIONS:
+                P("error", ln, f"unknown function {fn}() (the game has: {', '.join(sorted(functions))})")
+            continue
+        kinds = [a["kind"] for a in functions[fn]["args"]]
+        kind = kinds[0] if kinds else None
+        if kind == "portrait" and arg not in ix.portrait_names:
+            P("error", ln, f"{fn}: no character asset '{arg}'")
             continue
         if kind == "path" and arg not in ix.paths:
             P("warning", ln, f"path_completed: no path '{arg}' in the project")
         elif kind == "event" and arg not in ix.events:
-            P("warning", ln, f"event_fired: no event '{arg}' in the project")
+            P("warning", ln, f"event_fired: no event '{arg}' in the project" + _event_hint(arg, ix))
         elif kind == "war" and arg not in ix.wars:
             P("error", ln, f"{fn}: no war '{arg}'")
         elif kind == "counter" and arg not in ix.variables and arg not in ix.yarn_sets["counter"]:

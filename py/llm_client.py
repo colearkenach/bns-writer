@@ -36,10 +36,17 @@ def nothing_listening(url: str, wait: float = 0.25) -> bool:
         return True
 
 
+# Low effort: Qwen-based models otherwise think for minutes. Models without the setting ignore it.
+THINKING = {"enable_thinking": True, "reasoning_effort": "low"}
+THINK_ASK = ("Think first, in under 200 words: who is in the room now and who is not, what each of them wants and hides here, what was "
+             "already said (don't say it again), and what happens next. Then write.")
+
+
 class KoboldClient:
     def __init__(self, base_url: str = "http://127.0.0.1:5001", retry_seconds: float = 180, log=print):
         self.base = base_url.rstrip("/")
         self.retry_seconds = retry_seconds
+        self.think_ask = THINK_ASK
         self.log = log
 
     # ---- small requests ------------------------------------------------
@@ -54,7 +61,8 @@ class KoboldClient:
             return json.loads(r.read().decode("utf-8"))
 
     def status(self) -> dict:
-        """{'up': bool, 'model': str, 'ctx': int, 'version': str, 'error': str}"""
+        """{'up': bool, 'model': str, 'ctx': int, 'version': str, 'error': str, 'thinks': bool}. thinks: started with --jinjathink false (or --jinja), so
+        a model that can think does it when asked."""
         if nothing_listening(self.base):
             return {"up": False, "model": "", "ctx": 0, "version": "", "error": f"KoboldCpp isn't running ({self.base})"}
         try:
@@ -65,10 +73,11 @@ class KoboldClient:
             except Exception:
                 ctx = 0
             try:
-                version = self._get("/api/extra/version").get("version", "")
+                about = self._get("/api/extra/version")
             except Exception:
-                version = ""
-            return {"up": True, "model": model, "ctx": ctx, "version": version, "error": ""}
+                about = {}
+            return {"up": True, "model": model, "ctx": ctx, "version": about.get("version", ""), "error": "",
+                    "thinks": bool(about.get("jinja"))}
         except Exception as e:  # noqa: BLE001 - any failure means "not reachable"
             return {"up": False, "model": "", "ctx": 0, "version": "", "error": str(e)}
 
@@ -114,13 +123,16 @@ class KoboldClient:
     # ---- streaming chat -------------------------------------------------------
     def stream_chat(self, messages: list[dict], max_tokens: int, temperature: float,
                     on_token=None, cancel: threading.Event | None = None, stop: list[str] | None = None,
-                    extra: dict | None = None):
+                    extra: dict | None = None, think: int = 0):
         """Streams one completion. Returns (text, finish_reason). Retries while the server is
         unreachable or busy, but only before any text has arrived. extra: more sampler settings
-        (KoboldCpp reads e.g. repetition_penalty on this endpoint)."""
+        (KoboldCpp reads e.g. repetition_penalty on this endpoint). think: let the model think first, in at most this many
+        tokens. That is a request of its own, so the reply still goes on from the opening the writer gives it; a model that
+        doesn't think is asked without it."""
         body = {
             "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
             "min_p": 0.05, "top_p": 0.95, "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False},       # read only by a KoboldCpp started with --jinja or --jinjathink
         }
         if extra:
             body.update(extra)
@@ -132,6 +144,13 @@ class KoboldClient:
             if cancel and cancel.is_set():
                 raise Cancelled()
             try:
+                if think and messages[-1]["role"] == "assistant" and len(messages) > 1:
+                    asked = messages[:-2] + [{**messages[-2], "content": messages[-2]["content"] + "\n\n" + self.think_ask}]
+                    thoughts = self._thoughts(asked, think, temperature, cancel)
+                    if thoughts:
+                        body["messages"] = asked + [{"role": "assistant", "content": f"<think>\n{thoughts}\n</think>\n\n" + messages[-1]["content"]}]
+                        body["chat_template_kwargs"] = THINKING
+                    think = 0           # a retry doesn't think all over again
                 return self._stream_once(body, on_token, cancel)
             except urllib.error.HTTPError as e:
                 detail = e.read().decode("utf-8", "replace")[:300]
@@ -150,8 +169,63 @@ class KoboldClient:
             self._sleep(delay, cancel)
             delay = min(delay * 2, 20)
 
-    def _stream_once(self, body: dict, on_token, cancel):
+    def go_on(self, text: str, max_tokens: int, temperature: float, cancel: threading.Event | None = None, stop: list[str] | None = None,
+              extra: dict | None = None) -> str:
+        """Goes on writing a document, with no chat around it (scene_event.py): the model carries on in the manner of what stands
+        there instead of answering as an assistant."""
+        body = {"prompt": text, "max_tokens": max_tokens, "temperature": temperature, "min_p": 0.05, "top_p": 1, "top_k": 0, "stream": True, **(extra or {})}
+        if stop:
+            body["stop"] = stop
+        deadline, delay = time.time() + self.retry_seconds, 3
+        while True:
+            if cancel and cancel.is_set():
+                raise Cancelled()
+            try:
+                return self._stream_once(body, None, cancel, "/v1/completions")[0]
+            except urllib.error.HTTPError as e:
+                if e.code < 500 and e.code != 429 or time.time() >= deadline:
+                    raise KoboldError(f"KoboldCpp returned HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from e
+            except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+                if time.time() >= deadline:
+                    raise KoboldError(f"KoboldCpp is not reachable at {self.base} ({e}). Start it with 'Start Roleplay AI.bat' and try again.") from e
+            self._sleep(delay, cancel)
+            delay = min(delay * 2, 20)
+
+    def _thoughts(self, messages: list[dict], max_tokens: int, temperature: float, cancel) -> str:
+        """What the model thinks before it answers, "" when it doesn't. KoboldCpp sends thoughts apart (reasoning_content);
+        the answer itself isn't wanted here, so the request is stopped where it begins."""
+        body = {"messages": messages, "max_tokens": max_tokens, "temperature": temperature, "min_p": 0.05, "top_p": 0.95,
+                "stream": True, "chat_template_kwargs": THINKING}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+        got: list[str] = []
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            for raw in resp:
+                if cancel and cancel.is_set():
+                    self.abort()
+                    raise Cancelled()
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    delta = (json.loads(line[5:]).get("choices") or [{}])[0].get("delta") or {}
+                except json.JSONDecodeError:
+                    continue            # [DONE]
+                if delta.get("reasoning_content"):
+                    got.append(delta["reasoning_content"])
+                elif (delta.get("content") or "").strip():
+                    self.abort()
+                    break
+        text = "".join(got).strip()
+        if not text:
+            return ""
+        # Cut off by the limit: end on a whole line, or the reply carries the half thought on inside the scene.
+        if text[-1] not in ".!?)\"'" and "\n" in text:
+            text = text[:text.rfind("\n")].rstrip()
+        return text + "\n\nThat's enough. Now the text itself, nothing else."
+
+    def _stream_once(self, body: dict, on_token, cancel, path: str = "/v1/chat/completions"):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
         parts: list[str] = []
         finish = None

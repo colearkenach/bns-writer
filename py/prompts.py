@@ -1,4 +1,5 @@
-"""Builds the prompts for the four kinds of work: a scene (one Yarn node), paths, events and decisions.
+"""Builds the prompts for paths, events and decisions, and for planning new options in a scene (the scene itself:
+scene_prompts.py).
 
 Each prompt carries the country's design note, its stats and flags, the leader(s), what already
 exists (the tree, events, wars), real examples from the game in the target format, and the
@@ -15,9 +16,7 @@ from project_index import ProjectIndex, split_nodes, turn_to_date
 
 HERE = Path(__file__).resolve().parent
 
-# The designer's standing rule on endings, condensed from Docs/Style/Style_Guide.md in the game's repo (keep it in step
-# with that file). The long form goes into the system prompt; the short form goes into the rules next to each scene
-# task, because local models follow an instruction near the end of the prompt far better than one at the top.
+# The designer's standing rule on endings (condensed from the project's old style guide), in the system prompt.
 ENDINGS = """Endings (the designer's standing rule):
 - End a paragraph, a description or a line of narration when the information ends. The last sentence gives the player something they would otherwise miss: who is involved, what is at stake, what it costs, what happens next. If the player would not miss the last sentence, leave it out.
 - No artificial dramatic endings: no short punchy closer after longer sentences, no one-line declaration meant to sound profound, no ominous or wry last word, no clever twist. Not every text needs a hook.
@@ -28,10 +27,6 @@ ENDINGS = """Endings (the designer's standing rule):
 - Before: "The Yasuda empire has fallen, and the markets with it. The Diet has kept the Emperor's cabinet. Now it must govern the wreckage."
   After: "The Yasuda empire has fallen, and the markets with it. The Diet has kept the Emperor's cabinet in office."
 - No real-world history: never say what happened to a person or event in our real history ("Real life: hanged 1946", "in our history he..."). The game has its own history. Events from before the point of divergence are part of it and can be mentioned as such ("Eva Peron died in 1952")."""
-
-ENDINGS_SHORT = ("- End each line when its information ends. No punchline, ominous one-liner, rhetorical question or "
-                 "trailing ellipsis to close a beat, and no closer about someone watching, waiting or listening, or "
-                 "about nobody saying, asking or moving. End the scene on what happens, said plainly.")
 
 SYSTEM = """You are a senior narrative designer and writer on Blood and Soil, a grand-strategy game in the spirit of The New Order: Last Days of Europe. The Axis won the Second World War. The game runs from January 1961 (turn 1, one turn per month) to December 1972. The player leads one country through a leader's path tree (focus tree), decisions, events and short visual-novel scenes written in Yarn Spinner.
 
@@ -114,19 +109,6 @@ Effects (one per line, or several joined with ";"):
 Only use stats, flags, events, wars, leaders and factions that exist (listed above) or that your own drafts create.
 New flags are fine; name them with the leader's or country's prefix. Don't invent new stats."""
 
-SCENE_RULES = """Rules for the rewrite:
-1. Keep every command line (<<...>>) exactly as written, in the same place: the same commands before the options, under each option, and inside each <<if>>.
-2. Keep every option (->) in the same order, with the same commands under it. You may polish an option's text, keeping its meaning, under 90 characters.
-3. Replace the Dev Note lines with the scene itself: narration and dialogue that cover everything the notes say. A "Writer's note" tells you something to respect; don't print it. Don't invent history the notes and design note don't support (no new dates, reforms, crises or past events); invent only small concrete detail: a room, the weather, an aide, a gesture.
-4. Narration: plain lines in the PAST tense throughout ("He read the petition", never "He reads"), third person. One to three sentences per line, because each line is one text box. No blank lines.
-5. Dialogue: "Full Name: what they say". Use the exact names given below for leaders. Minor characters (aides, generals, journalists) may speak too, with their real name or a short title.
-6. Under each option, after its commands and indented the same way, you may add one to four lines showing the immediate result.
-7. Never put { } [ ] # or // in a line of text. Never put a colon in narration: Yarn reads the text before a colon as a speaker's name. Use a dash instead.
-8. Only use <<show_portrait left|right ASSET>> with the portrait assets listed below; the commands already in the node are usually enough.
-9. Write the whole node: start with the title line, then ---, and end with === on its own line.
-10. Endings: end each line when its information ends. No punchline, ominous one-liner, rhetorical question or trailing ellipsis to close a beat, and no closer about someone watching, waiting or listening, or about nobody saying, asking or moving. End the scene on what happens, said plainly."""
-
-
 @dataclass
 class Plan:
     kind: str
@@ -181,9 +163,12 @@ def country_header(ix: ProjectIndex, iso: str) -> str:
     return f"{c['name']} (ISO {iso}, Yarn folder {c.get('tag', iso)})" + (f", starting leader {start}" if start else "")
 
 
-def design_notes(ix: ProjectIndex, iso: str, limit: int = 16000) -> str:
+def design_notes(ix: ProjectIndex, iso: str, limit: int = 16000, turn: int = 1) -> str:
+    """What is true in the country (guide/countries) and the project's design note about it."""
+    import guide as G
     chunks = ix.country_docs(iso)
-    text = "\n\n".join(t for _title, t in chunks)
+    here = G.country(iso, turn)
+    text = "\n\n".join(([here] if here else []) + [t for _title, t in chunks])
     # Tables of file paths are noise for the model.
     text = re.sub(r"(?m)^\| (Data|Scenes) \|.*\n", "", text)
     return text[:limit]
@@ -258,134 +243,6 @@ def factions_text(ix: ProjectIndex) -> str:
 
 
 # ---- scene ------------------------------------------------------------------------------------------
-def scene_examples(ix: ProjectIndex, cfg: dict, exclude: str) -> list[tuple[str, str]]:
-    out = []
-    for ex in cfg.get("scene_examples") or ["examples/scene_example.yarn"]:
-        p = Path(ex) if Path(ex).is_absolute() else HERE / ex
-        text = None
-        if p.suffix == ".yarn" and p.exists():
-            text = p.read_text(encoding="utf-8-sig")
-            text = "\n".join(l for l in text.splitlines() if not l.startswith("//")).strip()
-        elif ex in ix.nodes:
-            text = ix.node_text(ex)
-        if not text:
-            continue
-        nodes = split_nodes(text)
-        if nodes and nodes[0]["title"] == exclude:
-            continue
-        out.append((nodes[0]["title"] if nodes else ex, text))
-    return out
-
-
-def scene_portraits(ix: ProjectIndex, node_text: str, iso: str) -> list[str]:
-    names = set(re.findall(r"<<show_portrait\s+\w+\s+(\w+)>>", node_text))
-    for key in ix.country_leaders(iso.split("_")[0]):
-        names.add(ix.leaders[key]["asset"])
-    return sorted(names)
-
-
-def build_scene(ix: ProjectIndex, cfg: dict, title: str, brief: str = "", lines: str = "30-50",
-                current: str | None = None, allow_new: bool = False) -> Plan:
-    node = current if current is not None else ix.node_text(title)
-    if node is None:
-        raise ValueError(f"no node {title} in the project")
-    meta = ix.nodes.get(title) or {}
-    rel = meta.get("file", "")
-    tag = rel.split("/")[0] if rel else ""
-    iso = ix.tag_to_iso.get(tag, tag)
-    path = ix.paths.get(title) or next((p for p in ix.paths.values() if p["scene"] == title), None)
-    leader = ix.path_leader.get(path["id"]) if path else None
-    plan = Plan(kind="scene", system=SYSTEM, title=title)
-    S = plan.sections
-    S.append((3, f"Country: {country_header(ix, iso)}", design_notes(ix, iso, 14000)))
-    header = ix.file_header_comments(rel)
-    if header:
-        S.append((6, f"Notes at the top of {rel}", header))
-    # Who appears
-    portraits = scene_portraits(ix, node, iso)
-    who = []
-    for asset in sorted(set(re.findall(r"<<show_portrait\s+\w+\s+(\w+)>>", node))):
-        key = ix.leader_by_asset.get(asset)
-        if key:
-            who.append(f"- {leader_text(ix, key)}")
-    if leader and not any(ix.leaders[leader]["asset"] in w for w in who):
-        who.insert(0, f"- {leader_text(ix, leader)}")
-    S.append((8, "Characters in this scene (speak with these exact names)", "\n".join(who) or "(no portraits)"))
-    S.append((2, "Other leaders of the country", leaders_text(ix, iso)))
-    if path:
-        info = [f"{path['id']} \"{path['name']}\", available {turn_to_date(path['turn'])}"]
-        if path["needs"]:
-            info.append("needs " + " + ".join(" or ".join(g) for g in path["needs"]))
-        txt = "; ".join(info) + f"\nDescription: {path['description']}"
-        if path["notes"]:
-            txt += f"\nDesign note: {path['notes']}"
-        S.append((9, "The path this scene belongs to", txt))
-        # Continuity: the scenes of the paths it needs
-        prev = []
-        for g in path["needs"][:2]:
-            for pid in g[:1]:
-                p2 = ix.paths.get(pid)
-                t2 = ix.node_text(p2["scene"]) if p2 else None
-                if t2:
-                    prev.append(t2)
-        if prev:
-            S.append((4, "Earlier scenes in this leader's story (for continuity)", "\n\n".join(prev)[:5000]))
-    S.append((5, "Stats and flags", stats_text(ix, iso, leader)))
-    exs = scene_examples(ix, cfg, title)
-    if exs:
-        S.append((7, "Style example: a finished scene from this game (match its manner, not its content)",
-                  "\n\n".join(t for _n, t in exs[:2])))
-        plan.examples = [n for n, _t in exs[:2]]
-    S.append((10, "The node to write (the whole original, for reference)", node))
-    plan.used = [t for _p, t, x in S if x]
-    plan.portraits = portraits
-    plan.iso = iso
-    plan.prefix = (ix.leaders[leader]["asset"] + "_") if leader and leader in ix.leaders else (iso.split("_")[0] + "_")
-    plan.leader_name = ix.leaders[leader]["name"] if leader and leader in ix.leaders else ""
-    import scene_writer as SW
-    np = SW.node_parts(node)
-    plan.parts = np[1] if np and np[2] else None
-    plan.brief = brief
-    plan.lines = lines
-    if plan.parts:
-        set_scene_part(plan, 0, [], allow_new=allow_new)
-        return plan
-    task = [f"# Task\nWrite {title} as a finished scene, about {lines} lines long.", SCENE_RULES,
-            "Portrait assets you may use: " + ", ".join(portraits)]
-    if brief.strip():
-        task.append(f"The designer's brief (follow it): {brief.strip()}")
-    plan.task = "\n\n".join(task)
-    plan.prefill = f"title: {title}\n---\n"
-    return plan
-
-
-PART_STYLE = """Style:
-- Narration in the PAST tense, third person, one or two sentences per line (each line is one text box). No blank lines.
-- Dialogue as "Full Name: what they say", with the exact names listed under Characters. Others may speak with a real
-  name or a short title.
-- Concrete and restrained. Don't repeat a phrase or a sentence pattern; don't pile up "and ... and ... and".
-- Don't invent history the notes don't support (no new appointments, dates, crises or past events); invent only small
-  detail: a room, the weather, an aide, a gesture.
-- Never put { } [ ] # or // in a line, and no colon in narration (Yarn reads the text before a colon as a speaker's
-  name; use a dash).
-""" + ENDINGS_SHORT
-
-
-def _lines_per_part(lines: str, n: int) -> str:
-    m = re.match(r"(\d+)\s*-\s*(\d+)", lines or "")
-    lo, hi = (int(m.group(1)), int(m.group(2))) if m else (30, 50)
-    lo, hi = max(6, lo // max(1, n)), max(10, hi // max(1, n))
-    return f"{lo}-{hi}"
-
-
-def _new_opts(plan: Plan, k: int) -> list:
-    return (getattr(plan, "new_options", None) or {}).get(k, [])
-
-
-def _all_opts(plan: Plan, k: int) -> str:
-    return " | ".join([o.text for o in plan.parts[k].options] + [o.text for o in _new_opts(plan, k)])
-
-
 def set_option_planner(plan: Plan, parts: list, counters: list[str], *, force: bool = False,
                        wanted: int | None = None) -> None:
     """The task for planning the new options the brief asks for, before the scene is written (one line per option:
@@ -418,137 +275,6 @@ def set_option_planner(plan: Plan, parts: list, counters: list[str], *, force: b
             "" if force else "If the brief doesn't ask for any new option, write NONE. ") + "Then write END.",
     ] if x)
     plan.prefill = "Q" if force else ""
-
-
-def _part_outline(plan: Plan, k: int, per: str, retry: bool) -> str:
-    """A Yarn comment at the end of the prefill that tells the model what comes next. Local models follow an outline in
-    their own text far better than an instruction several thousand tokens back (without it they skip the transition
-    and list the next options straight away)."""
-    part = plan.parts[k]
-    n = len(plan.parts)
-    hint = next((re.sub(r"^\s*Dev Note:\s*", "", l).strip() for l in part.lead
-                 if l.strip().startswith("Dev Note:") and "another choice follows" not in l.lower()), "")
-    hint = (hint[:160] + "...") if len(hint) > 160 else hint
-    first = "the opening" if k == 0 else "a transition from the last answer to the next subject"
-    out = (f"// Part {k + 1} of {n}. First " if n > 1 else "// First ") + first + (f" ({hint})" if hint else "") + \
-        f": narration and dialogue, about {per} lines."
-    if part.options:
-        out += " Then the options: " + _all_opts(plan, k) + "."
-    if retry:
-        out += " The transition comes first and is at least " + per.split("-")[0] + " lines long; no option before it."
-    return out + "\n"
-
-
-def set_scene_leadin(plan: Plan, k: int, written: list[str]) -> None:
-    """The task for the transition into question k on its own (no options in sight, so the model writes prose)."""
-    part = plan.parts[k]
-    n = len(plan.parts)
-    per = _lines_per_part(plan.lines, n)
-    hint = next((re.sub(r"^\s*Dev Note:\s*", "", l).strip() for l in part.lead
-                 if l.strip().startswith("Dev Note:") and "another choice follows" not in l.lower()), "")
-    opts = _all_opts(plan, k)
-    plan.task = "\n\n".join(x for x in [
-        "# Task",
-        f"Here is {plan.title} as written so far:\n" + "\n".join(written),
-        f"Write the next lines: the transition from the last answer to the next question, about {per} lines of narration "
-        f"and dialogue. Move the scene on (a new subject, a later hour, another room) and lead up to the decision whose "
-        f"answers will be: {opts}." + (f" What the designer's notes say about it: {hint}" if hint else ""),
-        "These lines are played whichever answer the player gave to the last question, so don't assume or mention a "
-        "particular answer; pick the scene up after the decision has been made.",
-        "Write only those lines: no options (->), no commands (<<...>>), no title. Then write END on its own line.",
-        PART_STYLE,
-        f"The designer's brief: {plan.brief.strip()}" if plan.brief.strip() else "",
-    ] if x)
-    plan.prefill = ""
-
-
-def set_scene_branch(plan: Plan, view: list[str], options: list[dict], i: int, effects: str, lines: str) -> None:
-    """The task for what happens right after option i is chosen: a short scene of its own, with the others reacting."""
-    chosen = options[i]["text"]
-    others = [o["text"] for j, o in enumerate(options) if j != i]
-    who = getattr(plan, "leader_name", "") or "the leader"
-    plan.task = "\n\n".join(x for x in [
-        "# Task",
-        f"Here is {plan.title} so far, up to a decision:\n" + "\n".join(view),
-        f"The player chose: \"{chosen}\"" + (f" (instead of: {'; '.join(others)})" if others else "") + ".",
-        f"What this choice does in the game: {effects}.",
-        f"Write what happens right after this choice, about {lines} lines. The others in the room react in character to "
-        f"THIS choice: they argue, push back, warn, bargain, approve grudgingly or press for more, and {who} answers. Show "
-        "what the choice means and what it costs, in story terms (the effects above, never as numbers): who is pleased, who "
-        "is not, and why. Mostly dialogue, with a little narration. End on the immediate consequence, stated plainly "
-        "(not a punchline or an ominous last line), so the scene can move on.",
-        "Write only those lines: no options (->), no commands (<<...>>), no title. Then write END on its own line.",
-        PART_STYLE,
-        f"The designer's brief: {plan.brief.strip()}" if plan.brief.strip() else "",
-    ] if x)
-    plan.prefill = ""
-
-
-def set_scene_part(plan: Plan, k: int, written: list[str], *, allow_new: bool = False, retry: bool = False,
-                   after_leadin: bool = False, options_only: bool = False) -> None:
-    """The task and prefill for part k of a scene written part by part (one part per question)."""
-    import scene_writer as SW
-    parts = plan.parts
-    n = len(parts)
-    asks = sum(1 for p in parts if p.options)
-    per = _lines_per_part(plan.lines, n)
-    part = parts[k]
-    lead_word = "The opening" if k == 0 else "A transition from the last answer"
-    task = [
-        "# Task",
-        f"Write {plan.title} as a finished scene. " + (
-            f"It asks {asks} questions, so it is written one part at a time, continuing the scene as it stands. "
-            f"Now write part {k + 1} of {n}." if n > 1 else "Write it now."),
-        f"The original of this part (rewrite it; don't copy the Dev Note lines):\n{SW.part_text(part)}",
-    ]
-    new = _new_opts(plan, k)
-    new_txt = " | ".join(o.text for o in new)
-    if after_leadin:
-        steps = ["1. The transition is already written: it is at the end of the scene so far. Continue straight with the "
-                 "options."]
-    else:
-        steps = [f"1. {lead_word} and the lead-up" + (" to the question" if part.options else "") +
-                 f": narration and dialogue covering what the Dev Notes above say, about {per} lines." +
-                 ("" if k == 0 else " Move the scene on (a new subject, a later hour, another room) rather than going back "
-                                    "over the last part.") +
-                 (f" The designer added {'a new answer' if len(new) == 1 else 'new answers'} ({new_txt}): let someone "
-                  "in the room raise it or push for it, so it is plainly on the table." if new else "")]
-    if part.options:
-        if new:
-            steps.append("2. The options, each on a line starting with \"-> \" (you may polish the wording; under 90 "
-                         "characters): first the existing ones in the same order, then the new option"
-                         f"{'s' if len(new) > 1 else ''} the designer asked for: {new_txt}. All of them: "
-                         + _all_opts(plan, k) + ".")
-        else:
-            steps.append("2. The options, in the same order, each on a line starting with \"-> \" (you may polish the "
-                         "wording; under 90 characters).")
-        if options_only:
-            steps.append("3. Nothing under the options: what follows each answer is written separately.")
-        else:
-            steps.append("3. Under each option, indented with one tab, one to three lines showing the immediate result.")
-        steps.append("Don't write <<commands>> under the options: their flags and counters are added afterwards.")
-    if k == n - 1:
-        steps.append("This is the last part: end the scene after the last option's lines. Then write END on its own line.")
-    else:
-        steps.append("Then write END on its own line and stop; the next part comes later.")
-    task.append("Write, in this order:\n" + "\n".join(steps))
-    task.append(PART_STYLE)
-    if plan.brief.strip():
-        task.append(f"The designer's brief (follow it): {plan.brief.strip()}")
-    plan.task = "\n\n".join(task)
-    head = []
-    if k == 0:
-        for l in part.lead:
-            if not re.match(r"^\s*<<.*>>\s*$", l):
-                break
-            head.append(l.strip())
-    plan.prefill = f"title: {plan.title}\n---\n" + "\n".join(written + head) + ("\n" if written or head else "")
-    if after_leadin:
-        plan.prefill += ("// Now the options, in this order" + ("" if options_only else
-                                                                  ", each with one to three indented lines under it")
-                         + ": " + _all_opts(plan, k) + ".\n")
-    elif n > 1 or retry or new:
-        plan.prefill += _part_outline(plan, k, per, retry)
 
 
 # ---- paths, events, decisions -------------------------------------------------------------------

@@ -33,8 +33,9 @@ def _mark(p) -> None:
     except TypeError:
         return
     rel = os.path.relpath(a, _ROOT)
-    if not rel.startswith("..") and not os.path.isabs(rel):
-        _TOUCHED.add(rel.replace(os.sep, "/"))
+    rel = rel.replace(os.sep, "/")
+    if not rel.startswith("..") and not os.path.isabs(rel) and not rel.startswith("WriterDrafts/.history/"):   # never committed
+        _TOUCHED.add(rel)
 
 
 def _wrap(owner, name, which):
@@ -92,10 +93,12 @@ def setup(repo: str = PROJECT) -> dict:
     _ROOT = os.path.abspath(repo)
     if not getattr(builtins.open, "_bns_tracked", False):
         _install_tracking()
+    import draft_age as DA
     import image_gen as IG
     import server as S
     from bns_writer import Workspace
 
+    DA.FILE_TIMES = False        # every file here was just written, whatever its date in the repository
     # Nothing reaches Unity from here: the page commits the files instead.
     IG._refresh_unity = lambda ws, files, what="": "Saved."
     Workspace.notify_unity = lambda self, files, log=print: None

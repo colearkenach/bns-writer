@@ -19,6 +19,7 @@ import csv
 import datetime as _dt
 import io
 import json
+import math
 import os
 import random
 import re
@@ -122,6 +123,17 @@ DEFAULTS: dict = {
     # Z-Image Turbo ("a knife through the hand", text labels) and can copy reference pictures (a flag from the game:
     # neither model knows the swastika by itself). Dec 2026 tests. "zimage" = fast drafts.
     "event_model": "qwen",
+    # Newer models for events (the Model box on the page; Dec 2026), next to "qwen" and "zimage": they draw a new scene
+    # from an empty latent with the reference pictures shown as references, with no grey canvas, or change image 1
+    # (a scene). Tested on 8 events against Qwen-Image-Edit 2511, which gives a game portrait's face to other people
+    # too: FLUX.3 klein drew the person once, with that face, and kept the flags and banners (about 10 s a picture).
+    # Qwen-Image 2.1 and FLUX.2 klein were tried too and deleted (README). Files in LocalAI\models\image (ComfyUI's
+    # extra_model_paths.yaml). family: how the prompt names the pictures and which graph draws them.
+    "event_engines": {
+        "klein3": {"label": "FLUX.3 klein", "family": "flux3", "unet": "flux3-image-klein-int8-convrot.safetensors",
+                   "clip": "qwen3vl_4b_int8_convrot.safetensors", "clip_type": "flux3", "vae": "flux2-vae.safetensors",
+                   "steps": 16, "cfg": 1.0, "sampler": "euler", "scheduler": "simple", "alpha": 16.0},
+    },
     "canvas_instruction": "Paint a completely new picture over the whole of image 1: ",
     # An event can instead start from a picture of the scene (image 1 on the page): it is cut to the event's shape and
     # changed as the prompt says, with no canvas_instruction (see scene_prompt). That is drawn by the full
@@ -132,6 +144,13 @@ DEFAULTS: dict = {
     "scene_edit": {"steps": 20, "cfg": 4.0,
                    "negative": "cartoon, comic book, illustration, drawing, painting, paint splatter, graphic splash, "
                                "motion lines, speed lines, sticker, low quality, blurry, deformed face"},
+    # Speed "Best" for an event painted from scratch (Dec 2026): the full model without the Lightning LoRA, as for a
+    # scene. The 8-step LoRA gives a glossy, over-sharp, modern look; at the same seed the full model looked like a real
+    # film still, at about 50 s a picture instead of 15 s. The negative prompt names faults only, never a look, so the
+    # Painting, Political cartoon and Propaganda poster looks still work.
+    "event_best": {"steps": 20, "cfg": 4.0,
+                   "negative": "low quality, blurry, deformed face, deformed hands, extra fingers, oversaturated colours, "
+                               "plastic skin, glossy 3D render"},
     # Reference portraits that change something (clothes, image 2, your direction) are drawn in two passes: image 1
     # redrawn as a sharp photo of the same person first, then the change made on that. In one pass the face drifted
     # younger and generic (Dec 2026 Nixon tests). False = one pass.
@@ -215,6 +234,10 @@ def _character_refs(path: str, root: Path, fields: bool) -> dict:
     key = f"{p.parent.relative_to(root).as_posix()}/{p.stem}" if not fields else p.relative_to(root).with_suffix("").as_posix()
     out = {"asset": p, "key": key, "icon": _ref_guid(ICON_RE, text), "flag": _ref_guid(FLAG_RE, text),
            "ideology": _ref_guid(IDEOLOGY_RE, text)}
+    try:
+        out["guid"] = _meta_head_guid(path + ".meta")     # what Unified Names lines point at
+    except OSError:
+        out["guid"] = ""
     if fields:
         try:
             import unity_yaml as uy
@@ -230,6 +253,21 @@ def _event_refs(path: str) -> dict:
     return {"asset": p, "image": _ref_guid(IMAGE_RE, p.read_text(encoding="utf-8", errors="replace"))}
 
 
+def _unified_refs(path: str) -> dict:
+    """A Unified Names asset's names and its government lines' leader and flag guids (countries.py reads the rest)."""
+    import unity_yaml as uy
+    p = Path(path)
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if "UnifiedNames" not in text:
+        return {"lines": []}
+    d = uy.load(text)
+    return {"asset": p, "id": p.stem, "whole": str(d.get("wholeCountry") or ""),
+            "default_name": str(d.get("defaultName") or ""), "default_flag": uy.guid_of(d.get("defaultFlag")),
+            "lines": [{"leader": uy.guid_of(g.get("leader")), "name": str(g.get("name") or ""),
+                       "flag": uy.guid_of(g.get("flag"))}
+                      for g in d.get("governments") or [] if isinstance(g, dict)]}
+
+
 class ArtIndex:
     """Sprite GUIDs under Resources/Art -> file, and the picture fields of every leader and event asset."""
 
@@ -240,6 +278,7 @@ class ArtIndex:
         self.others: dict[str, dict] = {}      # "Non-Leaders/JP_Takagi" -> name, iso, description...: not leaders
         self.ideologies: dict[str, str] = {}   # ideology asset guid -> its name ("Conservatism")
         self.events: dict[str, dict] = {}      # event id -> {"image": rel, "asset": Path}
+        self.unified: dict[str, dict] = {}     # "RF/RF_Yegorov@Russia" -> a Unified Names government line (unified_lines)
         self.scanned = 0.0
         self.lock = threading.Lock()
 
@@ -285,7 +324,7 @@ class ArtIndex:
 
         def entry(r: dict) -> dict:
             return {"icon": self._sprite(r["icon"]), "flag": self._sprite(r["flag"]), "asset": r["asset"],
-                    "ideology_base": ideologies.get(r["ideology"], "")}
+                    "ideology_base": ideologies.get(r["ideology"], ""), "guid": r.get("guid", "")}
 
         chars = res / "Characters"
         root = chars / "Leaders"
@@ -321,7 +360,31 @@ class ArtIndex:
                 continue
             events[r["asset"].stem] = {"image": self._sprite(r["image"]), "asset": r["asset"]}
         self.leaders, self.events = leaders, events
+        self.unified = self._unified_lines(res, leaders, get)
         self.scanned = time.time()
+
+    def _unified_lines(self, res: Path, leaders: dict, get) -> dict:
+        """The flag each Unified Names government line gives a whole country once its leader has unified it (Russia
+        under a reunifying warlord, Egypt under Nasser), by "<leader key>@<asset name>". The game flies the line's
+        flag, else the asset's default flag, else the leader's own (UnifiedNames.FlagFor). Dec 2026: none had a flag,
+        so the Images tab lists them as flags that may be needed."""
+        by_guid = {e["guid"]: k for k, e in leaders.items() if e.get("guid")}
+        out = {}
+        for p, st in fc.walk(res / "UnifiedNames", (".asset",)):
+            try:
+                u = get(p, st, _unified_refs)
+            except Exception:  # noqa: BLE001 - one unreadable asset shouldn't hide the others
+                continue
+            for n, line in enumerate(u["lines"]):
+                ldr = by_guid.get(line["leader"])
+                key = f"{ldr}@{u['id']}"
+                if not ldr or key in out:
+                    continue
+                out[key] = {"key": key, "leader": ldr, "leader_guid": line["leader"], "names": u["id"],
+                            "whole": u["whole"] or u["id"], "name": line["name"] or u["default_name"] or u["whole"] or u["id"],
+                            "flag": self._sprite(line["flag"]), "default_flag": self._sprite(u["default_flag"]),
+                            "asset": u["asset"], "line": n}
+        return out
 
 
 def load_reports(repo: Path) -> tuple[dict, dict]:
@@ -350,7 +413,8 @@ def needs_portrait(cur: str) -> bool:
     return not cur or cur == PLACEHOLDER_PORTRAIT or cur.startswith("?missing")
 
 
-FLAG_BADGES = {"same": "same flag – may need new", "none": "no flag", "missing": "flag file missing"}
+FLAG_BADGES = {"same": "same flag – may need new", "none": "no flag", "missing": "flag file missing",
+               "unified": "unified – may need a flag"}
 
 
 def flags_ok_file(app) -> Path:
@@ -397,6 +461,23 @@ def flag_status(ix, art: "ArtIndex", key: str, ldr: dict, cur: str, ok: dict | N
     return "same" if cur in nation else ""
 
 
+def unified_status(u: dict, ok: dict | None = None) -> str:
+    """For a Unified Names line (ArtIndex.unified): "unified" when neither the line nor its asset gives a flag, so the
+    whole country flies the leader's own (a warlord's regional flag for all of Russia) and may need one; "missing"
+    when its flag file is gone; "" otherwise, or while marked fine (ok, by the line's key) and still without a flag."""
+    own = u["flag"] or u["default_flag"]
+    if own.startswith("?missing"):
+        return "missing"
+    if own or (ok is not None and u["key"] in ok and ok[u["key"]] == u["flag"]):
+        return ""
+    return "unified"
+
+
+def unified_current(art: "ArtIndex", u: dict) -> str:
+    """The flag the unified country flies under the leader now: the line's, the asset's default, else the leader's."""
+    return u["flag"] or u["default_flag"] or art.leaders.get(u["leader"], {}).get("flag", "")
+
+
 def mark_flags_ok(app, keys: list[str] | None = None, undo: bool = False) -> dict:
     """Marks leaders' current flags as fine (keys=None: every leader marked now), or undoes it for keys."""
     ix = app.ws.ix
@@ -412,6 +493,10 @@ def mark_flags_ok(app, keys: list[str] | None = None, undo: bool = False) -> dic
                 if flag_status(ix, art, k, ldr, art.leaders.get(k, {}).get("flag", ""), ok)]
     n = 0
     for k in keys:
+        if k in art.unified:                # a Unified Names line: fine while it has no flag of its own
+            ok[k] = art.unified[k]["flag"]
+            n += 1
+            continue
         if k not in ix.leaders:
             raise ValueError(f"no leader {k}")
         ok[k] = art.leaders.get(k, {}).get("flag", "")
@@ -457,16 +542,22 @@ def character(app, key: str) -> dict | None:
 
 
 def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", supers: str = "", who: str = "",
-            has_art: bool = False) -> dict:
+            has_art: bool = False, prio: str = "") -> dict:
     """Leaders (portraits, flags) or events to draw for, with what they use now and whether they need art.
     supers (events): "only" = super events only, "hide" = no super events. who (portraits): "leaders" = leaders only,
     "others" = only the characters that aren't leaders. has_art: only the ones with a picture in the game (not a
     placeholder), all of them: the Game portrait... pickers. (They used to take the first 800 of all, which are the
-    ones that need art first, and in Dec 2026 more than 800 portraits did: the pickers were empty.)"""
+    ones that need art first, and in Dec 2026 more than 800 portraits did: the pickers were empty.)
+    prio (portraits): only the characters without a portrait at these levels, e.g. "1" or "12" (portrait_need.py)."""
     ix = app.ws.ix
     art = app.images.art.fresh()
     rep_leaders, rep_events = app.images.reports()
     ok = load_flags_ok(app) if kind == "flag" else {}
+    import characters as CH
+    import portrait_need as PN
+    marks = CH.real_people(app.ws) if kind == "portrait" else {}       # real person or not, by asset name
+    judged = PN.people(app.ws) if kind == "portrait" and not has_art else {}     # how much they need a portrait
+    seen = PN.shown(app.ws, art) if judged else {}
     ql = q.strip().lower()
     out = []
     if kind in ("portrait", "flag"):
@@ -488,10 +579,32 @@ def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", sup
             if ql and ql not in f"{key} {ldr['name']} {country}".lower():
                 continue
             badge = ("needs a portrait" if kind == "portrait" else FLAG_BADGES[flag_need]) if need else ""
+            level = PN.level_of(ldr["asset"], judged, seen) if need and judged else {}
+            if prio and str(level.get("level") or "-") not in prio:
+                continue
+            if level:
+                badge = level["name"]
             other = " \u00b7 not a leader" if ldr.get("non_leader") else ""
             out.append({"key": key, "name": ldr["name"], "sub": f"{key} \u00b7 {country}{other}", "need": need,
                         "badge": badge, "current": cur, "priority": row.get("Priority", ""),
-                        "non_leader": bool(ldr.get("non_leader"))})
+                        "non_leader": bool(ldr.get("non_leader")),
+                        "real": marks.get(ldr["asset"]) or {} if kind == "portrait" else {}, "level": level})
+        # The flag a whole country takes under each leader with a line in a Unified Names asset, listed after the
+        # leader's own (Dec 2026): it may be needed, since without one the country flies the leader's own flag.
+        for key, u in (art.unified.items() if kind == "flag" and not has_art else ()):
+            ldr = ix.leaders.get(u["leader"])
+            if not ldr or (iso and ldr["folder"] != iso and ldr["iso"] != iso):
+                continue
+            status = unified_status(u, ok)
+            if needs and not status:
+                continue
+            if ql and ql not in f"{key} {ldr['name']} {u['name']} {u['whole']}".lower():
+                continue
+            row = rep_leaders.get(u["leader"]) or {}
+            out.append({"key": key, "name": f"{ldr['name']} \u2013 {u['name']}",
+                        "sub": f"{u['leader']} \u00b7 {u['whole']} once unified (UnifiedNames/{u['names']})",
+                        "need": bool(status), "badge": FLAG_BADGES[status] if status else "",
+                        "current": unified_current(art, u), "priority": row.get("Priority", ""), "unified": True})
     else:
         for eid, e in ix.events.items():
             if e.get("silent"):
@@ -515,7 +628,7 @@ def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", sup
                                                                       + (f" \u00b7 {cname}" if cname else ""),
                         "need": need, "badge": "needs a picture" if need else ("" if shown else "never shown"),
                         "current": cur, "priority": row.get("Priority", ""), "super": e["super"]})
-    out.sort(key=lambda t: (not t["need"], t["priority"] or "9", t["key"].lower()))
+    out.sort(key=lambda t: (not t["need"], (t.get("level") or {}).get("level", 9), t["priority"] or "9", t["key"].lower()))
     total = len(out)
     return {"targets": out if has_art else out[:800], "total": total, "kind": kind}
 
@@ -527,6 +640,8 @@ def target_info(app, kind: str, key: str) -> dict:
     rep_leaders, rep_events = app.images.reports()
     icfg = app.images.icfg
     k = icfg["kinds"][kind]
+    if kind == "flag" and "@" in key:
+        return _unified_info(app, key)
     if kind in ("portrait", "flag"):
         ldr = ix.leaders.get(key) or (art.others.get(key) if kind == "portrait" else None)
         if not ldr:
@@ -546,6 +661,12 @@ def target_info(app, kind: str, key: str) -> dict:
             "flag_status": flag_status(ix, art, key, ldr, cur) if kind == "flag" else "",
             "flag_ok": kind == "flag" and load_flags_ok(app).get(key) == cur and bool(flag_status(ix, art, key, ldr, cur)),
         }
+        if kind == "portrait":
+            import characters as CH
+            import portrait_need as PN
+            info["real"] = CH.real_of(app.ws, ldr["asset"])
+            judged = PN.people(app.ws) if info["need"] else {}
+            info["level"] = PN.level_of(ldr["asset"], judged, PN.shown(app.ws, art)) if judged else {}
         if kind == "portrait" and ldr.get("non_leader"):
             # Non-leader portraits live in Art/CountryCharacters (US_LeMay.png, US_Rusk.png...).
             info["subject"] = f"{ldr['name']}, of {country}, in the early 1960s"
@@ -584,6 +705,38 @@ def target_info(app, kind: str, key: str) -> dict:
         shape = icfg["flag_shapes"].get(info["shape"])
         if shape:
             info["draw"], info["game"] = shape
+    return info
+
+
+def _unified_info(app, key: str) -> dict:
+    """target_info for the flag of a Unified Names line ("RF/RF_Yegorov@Russia"): the leader's, for the whole country
+    they have unified, under its name there. Put in the game as Flag_<leader asset>_<asset name>.png, and the line's
+    flag is pointed at it."""
+    art = app.images.art.fresh()
+    u = art.unified.get(key)
+    if not u:
+        raise ValueError(f"no Unified Names line {key} (a leader in the governments list of a UnifiedNames asset)")
+    info = target_info(app, "flag", u["leader"])
+    asset = info["asset"]
+    cur = unified_current(art, u)
+    status = unified_status(u)
+    own = f"Art/CountryFlags/Flag_{asset}_{u['names']}.png"
+    info.update({
+        "key": key, "name": f"{info['name']} \u2013 {u['name']}", "country": u["name"],
+        "role": " \u00b7 ".join(x for x in (info.get("role"), f"{u['whole']} once unified") if x),
+        "current": cur, "current_exists": bool(cur) and not cur.startswith("?") and (Path(app.ws.ix.res) / cur).exists(),
+        "need": bool(unified_status(u, load_flags_ok(app))), "flag_status": status,
+        "flag_ok": status == "unified" and load_flags_ok(app).get(key) == u["flag"],
+        "target_file": u["flag"] if u["flag"] and Path(u["flag"]).stem == Path(own).stem else own,
+        "shape": _flag_shape(Path(app.ws.ix.res) / cur if cur and not cur.startswith("?") else None, app.images.icfg),
+        "unified": {"names": u["names"], "whole": u["whole"], "name": u["name"], "flag": u["flag"],
+                    "default_flag": u["default_flag"], "leader": u["leader"], "leader_name": info["name"],
+                    "leader_flag": info["current"],
+                    "file": Path(u["asset"]).relative_to(Path(app.ws.repo)).as_posix()},
+    })
+    shape = app.images.icfg["flag_shapes"].get(info["shape"])
+    if shape:
+        info["draw"], info["game"] = shape
     return info
 
 
@@ -827,8 +980,11 @@ def event_look(direction: str, chosen: str = "auto") -> str:
 # change describes may change, while everyone keeps their seat, face and hair (without that, the man in the jump seat
 # in front of Kennedy vanished in 4 of 4 pictures; with it, 1 of 2). And it asks for the picture's own kind of
 # realism, against comic effects.
+# Dec 2026: "(only the poses and expressions ... change)" contradicted a face swap ("the bearded man in the middle gets
+# the face of the man from image 2"): with it, 1 of 2 pictures redrew the whole scene with the portrait's face on an
+# agent; without it, 2 of 2 kept the photo. So faces described above may change too.
 SCENE_KEEP = ("Keep the rest of image 1 as it is: the same people in the same seats and places, each with their own face "
-              "and hair (only the poses and expressions described above change), the same vehicles, place and "
+              "and hair (only the faces, poses and expressions described above change), the same vehicles, place and "
               "bystanders, the same framing, colours and grain. It stays the same kind of picture as image 1 (a "
               "photograph stays a real photograph), with no drawn or painted effects.")
 SCENE_SAME = "Make image 1 into a sharp, high-resolution picture, exactly as it is."
@@ -972,7 +1128,7 @@ You write prompts for an image model that draws the picture at the top of an eve
 The image model follows the first words of the prompt best and drops what comes late or is vague: a prompt that opens with the camera, the place or the mood gets a static picture of people standing or walking. So:
 
 Reply with exactly two lines and nothing else:
-PROMPT: one paragraph of at most 85 words. Begin with the main action, as the very first words, in strong concrete verbs that show bodies and faces in motion: "Panicked civilians sprinting toward the camera, mouths open screaming, a woman dragging a child by the hand...", "A young man holds a huge red flag high above his head, the flag billowing across the sky...", "A masked priest plunges a dagger into a bound victim on a stone altar, blood spilling...". Everything the designer's direction asks for must be in that opening and big enough to see: a flag, a weapon, fire, blood, a crowd, a body. Then what is behind them, then the place with details of the era (vehicles, weapons, buildings, clothing), time of day and weather; the mood last, in a few words. People by role, uniform and age, never by name (the image model doesn't know them). Flags and emblems by their colours and shapes. Avoid words the image model ties to modern films and games: say "brownshirt paramilitaries" or "SS men in black uniforms", never "stormtroopers" (it draws Star Wars armour). Describe flags, emblems and symbols by their exact shapes and colours so the image model can draw them, e.g. "a black hooked cross tilted 45 degrees in a white circle on a red field", unless a reference picture shows it: then write only "the flag from image 2" (or image 3) and don't describe it. Spell out how things touch or pierce each other ("a knife driven through the back of the hand, pinning it to the table, the blade sticking out of the palm"). {ART}If the direction asks for words in the picture (labels in a cartoon, a slogan on a poster), give each in double quotes, one to three words; otherwise no text, captions or signs with writing.
+PROMPT: one paragraph of at most 85 words. Begin with the main action, as the very first words, in strong concrete verbs that show bodies and faces in motion: "Panicked civilians sprinting toward the camera, mouths open screaming, a woman dragging a child by the hand...", "A young man holds a huge red flag high above his head, the flag billowing across the sky...", "A masked priest plunges a dagger into a bound victim on a stone altar, blood spilling...". Everything the designer's direction asks for must be in that opening and big enough to see: a flag, a weapon, fire, blood, a crowd, a body. Then what is behind them, then the place with details of the era (vehicles, weapons, buildings, clothing), time of day and weather; the mood last, in a few words. People by role, uniform and age, never by name (the image model doesn't know them). Put in only the people, groups, uniforms and flags that the event text or the direction gives: don't add soldiers, paramilitaries, flags or symbols of your own. Avoid words the image model ties to modern films and games: never "stormtroopers" (it draws Star Wars armour); say what uniform they wear instead. Describe flags, emblems and symbols by their exact shapes and colours so the image model can draw them, e.g. "a black hooked cross tilted 45 degrees in a white circle on a red field", unless a reference picture shows it: then write only "the flag from image 2" (or image 3) and don't describe it. Spell out how things touch or pierce each other ("a knife driven through the back of the hand, pinning it to the table, the blade sticking out of the palm"). {ART}If the direction asks for words in the picture (labels in a cartoon, a slogan on a poster), give each in double quotes, one to three words; otherwise no text, captions or signs with writing.
 CAPTION: a title for the picture, at most 6 words.""",
     "event_scene": ERA + """
 
@@ -983,7 +1139,7 @@ Describe the changed moment as a camera would see it: plain physical facts about
 The people stay who they are: the image model has to redraw a face that turns to a new angle or opens wide, and then it stops looking like the person. So keep each person where they are in image 1 and change their pose as little as the moment needs: a head that slumps or tips sideways, eyes shut, mouth slack, rather than a face thrown back to the sky or a wide-open scream (a scream is fine for someone who isn't the point of the picture).
 
 Reply with exactly two lines and nothing else:
-PROMPT: at most 80 words, beginning "Change image 1:", then what changes. Everything the designer's direction asks for must be there and big enough to see: what people do, wounds and blood, fire, smoke, a flag, a weapon. Point at people and things by where they are and what they wear in image 1 ("the man in the dark suit on the left of the back seat of the open car"), never by name (the image model doesn't know names). If the direction calls the scene "image 2" but there are no other pictures, it means image 1. Call other pictures "image 2" or "image 3" only when the program lists them, and don't describe them. No text, captions or signs with writing unless the direction asks for words (then in double quotes, one to three words).
+PROMPT: at most 80 words, beginning "Change image 1:", then what changes. Everything the designer's direction asks for must be there and big enough to see: what people do, wounds and blood, fire, smoke, a flag, a weapon. Point at people and things by where they are and what they wear in image 1 ("the man in the dark suit on the left of the back seat of the open car"), never by name (the image model doesn't know names). If someone gets the face of the person from image 2 (or 3), point at them that way and write "gets the face and hair of the man from image 2", with what that means for anything the direction names (a beard gone, shorter hair); then name each other person's own look in a few words and say they keep their own faces ("the agent on the left keeps his own face, sunglasses and moustache"). Otherwise the image model gives the portrait's face to the others too, or redraws the whole picture. If the direction calls the scene "image 2" but there are no other pictures, it means image 1. Call other pictures "image 2" or "image 3" only when the program lists them, and don't describe them. No text, captions or signs with writing unless the direction asks for words (then in double quotes, one to three words).
 CAPTION: a title for the picture, at most 6 words.""",
 }
 
@@ -1017,8 +1173,9 @@ def ai_messages(app, info: dict, subject: str, refs: int = 0, about: list | None
         if info.get("non_leader"):
             lines += [f"Character (not a leader): {info['name']} (asset {info['key']})", f"Country: {info['country']}"]
         else:
-            lines += [f"Leader: {info['name']} (asset {info['key']})", f"Country while they rule: {info['country']}",
-                      f"Ideology: {info['ideology'] or 'unknown'}"]
+            u = info.get("unified") or {}
+            lines += [f"Leader: {u.get('leader_name') or info['name']} (asset {u.get('leader') or info['key']})",
+                      f"Country while they rule: {info['country']}", f"Ideology: {info['ideology'] or 'unknown'}"]
         if info.get("role"):
             lines.append(f"Role: {info['role']}")
         if info.get("description"):
@@ -1031,8 +1188,14 @@ def ai_messages(app, info: dict, subject: str, refs: int = 0, about: list | None
                 notes = design_notes(app.ws.ix, info["iso"], 2500)
             except Exception:  # noqa: BLE001
                 notes = ""
+            u = info.get("unified")
+            if u:
+                lines.append(f"This flag is for the whole of {u['whole']} once {u['leader_name']} has unified it, as "
+                             f"{u['name']} (not for the regime they lead before).")
             if info.get("current"):
-                lines.append(f"The flag it uses now: {Path(info['current']).stem}" + ("" if info.get("need") else " (fine)"))
+                lines.append(f"The flag it uses now: {Path(info['current']).stem}" + ("" if info.get("need") else " (fine)")
+                             + (" (the leader's own, as no flag is set for the unified country)"
+                                if u and not (u["flag"] or u["default_flag"]) else ""))
             if info.get("notes"):
                 lines.append(f"Notes: {info['notes'][:400]}")
             if notes:
@@ -1102,10 +1265,67 @@ def ai_messages(app, info: dict, subject: str, refs: int = 0, about: list | None
     return [{"role": "system", "content": system}, {"role": "user", "content": "\n".join(lines)}]
 
 
+# Events with a game portrait in (Dec 2026 Kaczynski tests): Qwen gives the portrait's face to every person the prompt
+# doesn't tell apart from them. "FBI agents in dark suits" came out as five Kaczynskis, and he himself was left out. A
+# line saying only he has that face changed nothing; him first and each other man described on his own fixed it. The
+# chat model doesn't write that by itself, even told to in its instructions (Cydonia kept "two FBI agents in dark suits
+# and fedoras", and lost the opening in 2 of 3 when the rule was in the system prompt), so a second, short pass rewrites
+# its prompt that way. With the fill-in form below, 3 of 3 came out right; with rules alone, 1 of 3.
+PEOPLE_PASS = """You edit prompts for an image model. One person in the picture comes from a portrait, image {N}. The image model gives that portrait's face to every other person it can't tell apart from them, so a group such as "agents in dark suits" or "Guardsmen in helmets" comes out as copies of the person from image {N}.
+
+Rewrite the prompt in exactly this order:
+1. "The man from image {N}" (or "The woman from image {N}") and what they do.
+2. The other people up close, at most three, one by one, each in this form: "one <role>, a <age> <build> man with <hair colour or bald> and <a moustache, a beard, glasses, or clean-shaven>, in <their clothes from the prompt: uniform and its colour, helmet or hat, suit>, <what he does>". Always write "man" or "woman" in it (a "lean agent with glasses" was drawn as a woman), and always keep what they wear (without it, Guardsmen came out as modern policemen). Make up looks that fit the scene and differ from each other. No scars, wounds, bruises or marks on faces unless the prompt already has them: the image model draws them as a mutilated face. Every group in the prompt becomes its people, one by one, or goes far into the background.
+3. Everyone else: "far behind them, ..." or seen from behind.
+4. The place, the details of the era, the light and the mood, as in the prompt.
+At most 110 words. Never a name.
+
+Reply with the rewritten prompt only, one paragraph."""
+
+
+def people_pass(client, desc: str, slot: int) -> str:
+    """The chat model's event prompt rewritten so the person from image <slot> (a game portrait) comes first and every
+    other person up close has a face of their own; the prompt as it was if the rewrite looks wrong."""
+    text, _ = client.stream_chat([{"role": "system", "content": PEOPLE_PASS.replace("{N}", str(slot))},
+                                  {"role": "user", "content": desc}], max_tokens=320, temperature=0.5)
+    out = re.sub(r"\s*\n\s*", " ", re.sub(r"^\s*PRO\w{0,6}\s*:\s*", "", re.sub(r"[*_`]+", "", text).strip(), flags=re.I))
+    out = out.strip().strip('"')
+    if not re.search(rf"\bimage\s*{slot}\b", out, re.I) or not (len(desc) * 0.6 <= len(out) <= len(desc) * 3 + 200):
+        return desc
+    # A scar the pass made up (Dec 2026: "a thin scar across his cheek" came out at Speed Best as a face with no
+    # features and a bloody gash). Only when the prompt it was given has none.
+    if not _FACE_MARK.search(desc):
+        out = _FACE_MARK_CLAUSE.sub("", out)
+        out = re.sub(r"\bwith\s*,", "with", re.sub(r"\s+,", ",", re.sub(r"\s{2,}", " ", out)))
+    return out
+
+
+_FACE_MARK = re.compile(r"\b(?:scar\w*|wounds?|wounded|bruis\w*|burn marks?|pockmark\w*|birthmark\w*)\b", re.I)
+# "and a thin scar across his left cheek", "with a scarred face", ", a jagged scar on his jaw" (up to the next comma)
+_FACE_MARK_CLAUSE = re.compile(
+    r"(?:,?\s+(?:and|with)\s+|,\s*)(?:an?\s+)?(?:[\w-]+\s+){0,2}(?:scar(?:red|s)?|bruis\w*|birthmark|pockmark\w*)\b[^,.;]*",
+    re.I)
+
+
+_OTHER_PEOPLE = re.compile(r"\b(?:agents?|soldiers?|men|people|crowds?|police(?:m[ae]n)?|officers?|guards(?:men)?|troops"
+                           r"|others|everyone|mob|marshals?|cops?|fbi|guardsmen|militia\w*|rebels|workers|civilians)\b",
+                           re.I)
+
+
+# CAPTION: and its misspellings (CAPTITION, CAPTON, CAPTIONS), not "Captain". Dec 2026: Cydonia wrote "CAPTITION: The
+# Capture of the Leader", which stayed in the prompt, and Qwen painted the words across the bottom of the picture.
+_CAPTION = r"CAP[A-Z]{0,4}TI?ONS?\s*:"
+
+
 def parse_ai_reply(text: str) -> tuple[str, str]:
     t = re.sub(r"[*_`]+", "", text).strip()
-    caption = re.search(r"^\s*CAPTION\s*:\s*(.+)$", t, re.M | re.I)
-    b = re.sub(r"^\s*CAPTION\s*:.*$", "", t, flags=re.M | re.I).strip()
+    caption = re.search(rf"^\s*{_CAPTION}\s*(.+)$", t, re.M | re.I)
+    b = re.sub(rf"^\s*{_CAPTION}.*$", "", t, flags=re.M | re.I).strip()
+    if not caption:
+        # On the same line as the prompt: the caption is always last.
+        caption = re.search(rf"\s{_CAPTION}\s*(.+)$", b, re.I | re.S)
+        if caption:
+            b = b[:caption.start()].strip()
     b = re.sub(r"^\s*PRO\w{0,6}\s*:\s*", "", b, flags=re.I)      # PROMPT: (local models sometimes misspell it)
     b = re.sub(r"\s*\n\s*", " ", b).strip().strip('"')
     return b, (caption.group(1).strip().strip('"') if caption else "")
@@ -1178,9 +1398,16 @@ def build_prompt(app, body: dict) -> dict:
                              "the clothes when your direction keeps them, unless your direction asks to change them): "
                              + "; ".join(f'"{x}"' for x in left_out))
         if refs and kind == "event":
+            people = {int(a.get("slot") or 0) for a in about if a.get("what") == "portrait"}
+            if not scene and people & {2, 3}:
+                before = desc
+                desc = people_pass(client, desc, min(people & {2, 3}))
+                if desc != before:
+                    notes.append("Rewrote the prompt so the person from the game portrait comes first and everyone near "
+                                 "them has a face of their own (the image model gives a portrait's face to everyone it "
+                                 "can't tell apart).")
             # The chat model can't see the pictures; if it didn't name them, tell the image model to copy them.
             named = [n for n in (2, 3)[:refs] if re.search(rf"\bimage\s*{n}\b", desc, re.I)]
-            people = {int(a.get("slot") or 0) for a in about if a.get("what") == "portrait"}
             if len(named) < refs:
                 desc = desc.rstrip() + " " + " ".join(
                     f"The person from image {n} is in the picture, with the same face." if n in people
@@ -1218,6 +1445,16 @@ def build_prompt(app, body: dict) -> dict:
         if kind == "portrait":
             notes.append("The image model doesn't know who people are by name: describe their looks, upload a picture "
                          "of them as image 1, or use Write prompt with AI.")
+    if kind == "event" and refs and not body.get("ai"):
+        # Your own words with a game portrait in: the image model gives its face to everyone it can't tell apart.
+        about = body.get("refs_about") if isinstance(body.get("refs_about"), list) else []
+        ports = sorted({int(a.get("slot") or 0) for a in about if a.get("what") == "portrait"} & {2, 3})
+        if ports and _OTHER_PEOPLE.search(subject):
+            n = ports[0]
+            notes.append(f"With a game portrait as image {n}, the image model gives its face to every person you don't "
+                         f"tell apart from them. Start with the man from image {n} and give each of the others a look of "
+                         "their own (age, hair, a moustache, glasses, a helmet: \"a grey-haired agent with a thick "
+                         "moustache\"), or press Write prompt with AI, which does that.")
     return {"positive": positive, "caption": caption or info["name"], "notes": notes, "info": info,
             "look": info.get("look", "")}
 
@@ -1587,6 +1824,49 @@ def qwen_two_pass_graph(m: dict, restore: str, positive: str, width: int, height
     return g
 
 
+def engine_prompt(text: str, family: str, order: list[int]) -> str:
+    """The prompt's "image N" (the page's numbering: 1 = the scene, 2 and 3 = references) renamed for one of the
+    event_engines, which gets only the pictures there are, in this order of slots, and names them its own way."""
+    idx = {slot: i for i, slot in enumerate(order)}
+
+    def name(i: int) -> str:
+        return f"<ref_image_{i}>" if family == "flux3" else f"image {i + 1}"
+
+    return re.sub(r"\bimage\s*([1-3])\b", lambda mt: name(idx[int(mt.group(1))]) if int(mt.group(1)) in idx
+                  else mt.group(0), text, flags=re.I)
+
+
+def klein_graph(m: dict, positive: str, width: int, height: int, batch: int, seed: int, images: list[str]) -> dict:
+    """FLUX.3 klein as BFL's flux3_klein_int8_mi2i workflow: the pictures go through ReferenceMultiLatent (each scaled
+    to a megapixel, <ref_image_0> in the prompt), the model's shift is log(alpha), and it draws on an empty latent of
+    this size at cfg 1 (the negative is the positive zeroed out)."""
+    shift = math.log(float(m.get("alpha", 16.0)))
+    g = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": m["unet"], "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": m["clip"], "type": m["clip_type"], "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": m["vae"]}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": positive}},
+        "5": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "7": {"class_type": "ModelSamplingFlux", "inputs": {"model": ["1", 0], "max_shift": shift, "base_shift": shift,
+                                                            "width": width, "height": height}},
+        "8": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": width, "height": height, "batch_size": batch}},
+        "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["3", 0]}},
+        "11": {"class_type": "PreviewImage", "inputs": {"images": ["10", 0]}},
+    }
+    pos, neg = ["4", 0], ["5", 0]
+    for i, name in enumerate(images):
+        g[f"r{i}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+    if images:
+        g["6"] = {"class_type": "ReferenceMultiLatent", "inputs": {
+            "positive": pos, "negative": neg, "vae": ["3", 0], "resolution": "resize", "resolution.megapixels": 1.0,
+            **{f"images.image{i}": [f"r{i}", 0] for i in range(len(images))}}}
+        pos, neg = ["6", 0], ["6", 1]
+    g["9"] = {"class_type": "KSampler", "inputs": {
+        "model": ["7", 0], "seed": seed, "steps": int(m["steps"]), "cfg": float(m["cfg"]), "sampler_name": m["sampler"],
+        "scheduler": m["scheduler"], "positive": pos, "negative": neg, "latent_image": ["8", 0], "denoise": 1.0}}
+    return g
+
+
 def start_comfy(icfg: dict) -> str:
     """Starts ComfyUI like 'Start ComfyUI.bat' does, minimized, without opening a browser."""
     d = Path(icfg["comfy_dir"])
@@ -1649,6 +1929,57 @@ def _flatten(png: bytes, colour=(128, 128, 128)) -> bytes:
     out = io.BytesIO()
     bg.save(out, "PNG")
     return out.getvalue()
+
+
+# The game keeps portraits at 156x210. As a reference picture (Game portrait... / Their portrait) that copy is blown
+# up about five times to the model's megapixel, and in events the face came out with cracked, leathery skin (Dec 2026
+# Kaczynski tests). 413 of the 415 game portraits with a gallery folder have the same pixels as a picture's
+# .game_bg.png or .game.png there, so the drawing it was made from (832x1120 or 592x800) is sent instead.
+PORTRAIT_ART = ("CountryLeaders", "CountryCharacters")
+_FULL_SIZE: dict = {}
+
+
+def _grey_pixels(data: bytes):
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as im:
+        rgba = im.convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
+    bg.alpha_composite(rgba)
+    return bg.convert("RGB")
+
+
+def full_size_portrait(portraits_dir: Path, art_file: Path) -> Path | None:
+    """The gallery drawing a game portrait (Art/CountryLeaders/X.png or Art/CountryCharacters/X.png) was made from:
+    under Portraits/<country>/X/, the picture whose game-size version has the same pixels. None if there is none."""
+    from PIL import ImageChops, ImageStat
+    try:
+        key = (str(art_file), art_file.stat().st_mtime_ns)
+    except OSError:
+        return None
+    if key in _FULL_SIZE:
+        f = _FULL_SIZE[key]
+        if f is None or f.exists():
+            return f
+    found = None
+    try:
+        game = _grey_pixels(art_file.read_bytes())
+        for folder in sorted(portraits_dir.glob(f"*/{art_file.stem}")):
+            for small in sorted(folder.glob("*.png")):
+                if not small.name.endswith((".game_bg.png", ".game.png")):
+                    continue
+                full = small.with_name(small.name.split(".game")[0] + ".png")
+                if not full.exists():
+                    continue
+                g = _grey_pixels(small.read_bytes())
+                if g.size == game.size and ImageStat.Stat(ImageChops.difference(g, game).convert("L")).mean[0] < 0.5:
+                    found = full
+                    break
+            if found:
+                break
+    except Exception:  # noqa: BLE001
+        found = None
+    _FULL_SIZE[key] = found
+    return found
 
 
 def _recompress(png: bytes) -> bytes:
@@ -1838,10 +2169,46 @@ class ImageJobs:
         self._reports: tuple | None = None
         self._reports_t = 0.0
         self._models: dict | None = None
+        self._models_t = 0.0
+        # The image model this helper last drew with ("qwen", "zimage" or a key of event_engines): a job for another
+        # one unloads it first, so two big models never share the GPU (Dec 2026).
+        self._engine: str | None = None
 
     @property
     def icfg(self) -> dict:
         return image_config(self.app.cfg)
+
+    def engine_label(self, engine: str | None) -> str:
+        icfg = self.icfg
+        if engine == "qwen":
+            return icfg["ref_model"]["label"]
+        if engine == "zimage":
+            return icfg["model"]["label"]
+        return ((icfg.get("event_engines") or {}).get(engine or "") or {}).get("label", engine or "nothing")
+
+    def switch(self, engine: str) -> str:
+        """The Model box changed: unload the model in memory if it's a different one; the new one loads with the next
+        picture."""
+        old = self._engine
+        if self.job is not None or not old or old == engine:
+            return f"{self.engine_label(engine)} loads with the next picture." if old != engine else \
+                f"{self.engine_label(engine)} is the model in memory."
+        self.comfy().free()
+        self._engine = None
+        return f"Unloaded {self.engine_label(old)}; {self.engine_label(engine)} loads with the next picture."
+
+    def _use_engine(self, c: "Comfy", engine: str, job: dict) -> None:
+        if self._engine and self._engine != engine:
+            job["message"] = f"Unloading {self.engine_label(self._engine)} for {self.engine_label(engine)}…"
+            c.free()
+        self._engine = engine
+
+    def _engine_missing(self, c: "Comfy", m: dict) -> list[str]:
+        """The files of one of event_engines that ComfyUI doesn't have (fast_lora only if m uses it)."""
+        self._missing_models(c)               # fills self._models
+        have = self._models or {}
+        need = [("unet", m["unet"]), ("clip", m["clip"]), ("vae", m["vae"])] + ([("lora", m["lora"])] if m.get("lora") else [])
+        return [f for k, f in need if have.get(k) and f not in have[k]]
 
     def comfy(self) -> Comfy:
         return Comfy(self.icfg["comfy_url"])
@@ -1859,7 +2226,9 @@ class ImageJobs:
         """Model files the graph needs that ComfyUI doesn't have (checked once per ComfyUI start). ref: the
         reference-picture workflow (Qwen-Image-Edit) instead of Z-Image Turbo."""
         m = self.icfg["ref_model" if ref else "model"]
-        if self._models is None:
+        # Read again after a minute: ComfyUI sees files added to its model folders without a restart.
+        if self._models is None or time.time() - self._models_t > 60:
+            self._models_t = time.time()
             self._models = {"unet": c.options("UNETLoader", "unet_name"), "clip": c.options("CLIPLoader", "clip_name"),
                             "vae": c.options("VAELoader", "vae_name"),
                             "bg_model": c.options("LoadBackgroundRemovalModel", "bg_removal_name"),
@@ -1888,7 +2257,17 @@ class ImageJobs:
                 "fast_steps": int(icfg["ref_model"].get("fast_steps", 4)) if icfg["ref_model"].get("fast_lora") else 0,
                 "steps": int(icfg["ref_model"].get("steps", 8)),
                 "scene_steps": int((icfg.get("scene_edit") or {}).get("steps", 20)),
+                "best_steps": int((icfg.get("event_best") or {}).get("steps", 20)),
                 "scene_size": list(scene_size(*icfg["kinds"]["event"]["draw"])),
+                # The Model box for events: Qwen-Image-Edit 2511, the newer models, Z-Image Turbo.
+                "event_engines": [{"id": "qwen", "label": icfg["ref_model"]["label"], "missing": ref_missing}]
+                + [{"id": k, "label": v["label"], "missing": self._engine_missing(c, v) if comfy["up"] else [],
+                    "steps": int(v["steps"]), "fast_steps": int(v.get("fast_steps", 0)) if v.get("fast_lora") else 0,
+                    "fast_missing": bool(comfy["up"] and v.get("fast_lora")
+                                         and self._engine_missing(c, {**v, "lora": v["fast_lora"]}))}
+                   for k, v in (icfg.get("event_engines") or {}).items()]
+                + [{"id": "zimage", "label": icfg["model"]["label"], "missing": missing}],
+                "engine": self._engine, "engine_label": self.engine_label(self._engine) if self._engine else "",
                 "fast_missing": bool(comfy["up"] and self._models and self._models.get("lora")
                                      and icfg["ref_model"].get("fast_lora") not in self._models["lora"]),
                 "gallery_dir": icfg["gallery_dir"], "busy": self.job is not None,
@@ -1935,15 +2314,36 @@ class ImageJobs:
         count = max(1, min(4, int(body.get("count") or 1)))
         seed = body.get("seed")
         seed = int(seed) if str(seed or "").strip().isdigit() else random.randint(0, 2**48)
-        canvas = kind == "event" and (body.get("model") or icfg.get("event_model", "qwen")) == "qwen"
+        ev_model = str(body.get("model") or icfg.get("event_model", "qwen")) if kind == "event" else ""
+        new = (icfg.get("event_engines") or {}).get(ev_model) if kind == "event" else None
+        # canvas: an event drawn by a model that takes the reference pictures (images 1-3 on the page); with new, one
+        # of event_engines (no grey canvas, see engine_prompt), else Qwen-Image-Edit 2511.
+        canvas = kind == "event" and (ev_model == "qwen" or new is not None)
         refs, ref_meta = self._refs(kind, target, body.get("refs") or [], canvas)
-        m = icfg["ref_model" if refs or canvas else "model"]
+        m = new or icfg["ref_model" if refs or canvas else "model"]
         # An event changed from a picture of the scene: the full model (see scene_edit), drawn at scene_size and cut
         # back to the event's size; Speed "fast" = the 8-step Lightning LoRA. Small changes nothing there (the model
         # works on a megapixel either way).
         scene = canvas and any(r["slot"] == 1 for r in ref_meta)
+        if scene and not re.search(r"\bimage\s*1\b", positive, re.I):
+            # Dec 2026: a prompt for a picture painted from scratch was drawn with the designer's photo still in image
+            # 1, and the model mixed the photo and the new scene into neither. A prompt for a scene always says what to
+            # change in image 1 (Write prompt with AI and Quick prompt start it "Change image 1:").
+            raise ImageError("Image 1 (your picture of the scene) is loaded, so the picture would be image 1 changed, but "
+                             "the prompt describes a whole new picture and doesn't say what to change in image 1. Remove "
+                             "image 1 to paint this from scratch, or press Write prompt with AI or Quick prompt again for "
+                             "a change to image 1.")
         edit_size = None
-        if scene:
+        if new:
+            # One of event_engines: a scene is changed at scene_size like Qwen-Image-Edit's; no Best (its normal is
+            # its full model); Fast = its turbo LoRA, if it has one.
+            if scene:
+                draw, size = list(k["draw"]), "full"
+                edit_size = scene_size(*draw)
+            speed = "fast" if body.get("speed") == "fast" and m.get("fast_lora") else "normal"
+            if speed == "fast":
+                m = {**m, "lora": m["fast_lora"], "steps": int(m.get("fast_steps", 8))}
+        elif scene:
             sc = icfg.get("scene_edit") or {}
             draw = list(k["draw"])
             size = "full"
@@ -1952,6 +2352,12 @@ class ImageJobs:
             if speed == "normal":
                 m = {**m, "lora_strength": 0.0, "steps": int(sc.get("steps", 20)), "cfg": float(sc.get("cfg", 4.0)),
                      "negative": str(sc.get("negative") or "")}
+        elif canvas and body.get("speed") == "best":
+            # An event painted from scratch by the full model (see event_best).
+            eb = icfg.get("event_best") or {}
+            speed = "best"
+            m = {**m, "lora_strength": 0.0, "steps": int(eb.get("steps", 20)), "cfg": float(eb.get("cfg", 4.0)),
+                 "negative": str(eb.get("negative") or "")}
         else:
             # Speed "fast": Qwen with the 4-step Lightning LoRA (half the steps) instead of the 8-step one.
             speed = "fast" if body.get("speed") == "fast" and (refs or canvas) and m.get("fast_lora") else "normal"
@@ -1984,13 +2390,15 @@ class ImageJobs:
                      "scheduler": m.get("scheduler"), "count": count, "caption": str(body.get("caption") or "")[:60],
                      "subject": str(body.get("subject") or "")[:1000], "transparent": bool(k.get("cutout")),
                      "mode": "reference" if refs else "text", "refs": ref_meta,
-                     "engine": "qwen" if refs or canvas else "zimage", "passes": 2 if restore else 1, "size": size,
-                     "speed": speed,
-                     **({"lora": m["lora"]} if (refs or canvas) and float(m.get("lora_strength", 1)) else {}),
+                     "engine": ev_model if new else "qwen" if refs or canvas else "zimage",
+                     "passes": 2 if restore else 1, "size": size, "speed": speed,
+                     **({"lora": m["lora"]} if (refs or canvas) and m.get("lora") and float(m.get("lora_strength", 1))
+                        else {}),
                      **({"edit_size": list(edit_size), "negative": m.get("negative", "")} if edit_size else {}),
+                     **({"negative": m.get("negative", "")} if speed == "best" else {}),
                      **({"restore": restore} if restore else {})},
             "warning": warning, "_model": m,
-            "_cutout": bool(k.get("cutout")), "_refs": refs, "_canvas": canvas, "_restore": restore,
+            "_cutout": bool(k.get("cutout")), "_refs": refs, "_canvas": canvas, "_new": bool(new), "_restore": restore,
             "_crop": next((r.get("crop", "middle") for r in ref_meta if r["slot"] == 1), "middle"),
             "_edit_size": edit_size,
         }
@@ -2028,11 +2436,16 @@ class ImageJobs:
                     raise ValueError(f"no picture {r.get('name', '')} in the game's art")
             else:
                 raise ValueError(f"unknown reference source {src}")
-            data = f.read_bytes()
+            full = None
+            if src in ("current", "art") and f.parent.name in PORTRAIT_ART:
+                # The full-size drawing the game's 156x210 portrait was made from, if the gallery has it.
+                full = full_size_portrait(g.root / g.kinds["portrait"]["folder"], f)
+            data = (full or f).read_bytes()
             if src in ("current", "art"):
                 data = _flatten(data)     # the game's pictures can be transparent: show the model a solid background
             out.append((slot, data))
             meta.append({"slot": slot, "source": src, "name": r.get("name", "") if src != "current" else f.name,
+                         **({"full_size": full.relative_to(g.root).as_posix()} if full else {}),
                          **({"crop": r.get("crop") if r.get("crop") in SCENE_CROPS else "middle"}
                             if kind == "event" and slot == 1 else {})})
         if kind == "portrait" and out and out[0][0] != 1:
@@ -2072,16 +2485,42 @@ class ImageJobs:
             raise ImageError(f"ComfyUI is not running at {c.base}. Press 'Start ComfyUI' (or run Start ComfyUI.bat) "
                              "and try again.")
         refs = job.get("_refs") or []
-        qwen = bool(refs) or bool(job.get("_canvas"))
-        missing = self._missing_models(c, ref=qwen)
-        if missing:
-            raise ImageError("ComfyUI doesn't have " + ", ".join(missing) + (" (the Portrait - From Reference workflow's "
-                             "models)." if qwen else " (the Portrait - New Person workflow's models)."))
         m, icfg = job["meta"], self.icfg
-        qm = job.get("_model") or icfg["ref_model"]      # the Qwen settings (Fast: the 4-step LoRA)
-        if qwen and qm.get("lora") and self._models and self._models.get("lora") and qm["lora"] not in self._models["lora"]:
-            raise ImageError(f"ComfyUI doesn't have {qm['lora']} (needed for Speed: Fast); pick Normal.")
-        if job.get("_canvas"):
+        qm = job.get("_model") or icfg["ref_model"]      # the model's settings (Qwen Fast: the 4-step LoRA)
+        if job.get("_new"):
+            missing = self._engine_missing(c, qm)
+            if missing:
+                raise ImageError(f"ComfyUI doesn't have {', '.join(missing)} ({qm['label']}). Its files go in "
+                                 f"{LOCALAI}/models/image (diffusion_models, text_encoders, vae, loras); restart ComfyUI "
+                                 "after adding them" + (", or pick Speed: Normal." if qm.get("lora") else "."))
+        else:
+            qwen = bool(refs) or bool(job.get("_canvas"))
+            missing = self._missing_models(c, ref=qwen)
+            if missing:
+                raise ImageError("ComfyUI doesn't have " + ", ".join(missing) + (" (the Portrait - From Reference "
+                                 "workflow's models)." if qwen else " (the Portrait - New Person workflow's models)."))
+            if (qwen and qm.get("lora") and float(qm.get("lora_strength", 1)) and self._models
+                    and self._models.get("lora") and qm["lora"] not in self._models["lora"]):
+                raise ImageError(f"ComfyUI doesn't have {qm['lora']} (needed for Speed: Fast); pick Normal.")
+        self._use_engine(c, m["engine"], job)
+        if job.get("_new"):
+            # One of event_engines: the pictures there are (image 1 = the scene cut to scene_size, if any), in slot
+            # order, as references; the prompt's "image N" renamed to match (engine_prompt).
+            import hashlib
+            order, names = [], []
+            ew, eh = m["width"], m["height"]
+            for slot, data in refs:
+                if slot == 1:
+                    ew, eh = job.get("_edit_size") or (ew, eh)
+                    data = fit_scene(data, ew, eh, job.get("_crop", "middle"))
+                order.append(slot)
+                names.append(c.upload(data, f"{'scene' if slot == 1 else 'ref'}_{hashlib.sha1(data).hexdigest()[:16]}.png"))
+            positive = engine_prompt(m["positive"], qm["family"], order)
+            if positive != m["positive"]:
+                m["sent_prompt"] = positive          # kept in the picture's .json
+            job["message"] = f"Sending the prompt{' and pictures' if names else ''} to {qm['label']}…"
+            graph = klein_graph(qm, positive, ew, eh, job["count"], m["seed"], names)
+        elif job.get("_canvas"):
             # Qwen-Image-Edit drawing an event: image 1 is a blank canvas of the drawing size, with the instruction to
             # paint over it, or the designer's picture of the scene cut to that size, with the change as the
             # instruction. Any reference pictures are images 2 and 3.
@@ -2105,7 +2544,7 @@ class ImageJobs:
             names = {slot: c.upload(data, f"ref_{hashlib.sha1(data).hexdigest()[:16]}.png") for slot, data in others}
             graph = qwen_edit_graph(qm, instruction, ew, eh, job["count"], m["seed"], image1,
                                     names.get(2), job["_cutout"], names.get(3), scale1=not scene,
-                                    negative=qm.get("negative", "") if scene else "")
+                                    negative=qm.get("negative", ""))      # a scene, or Speed Best (full model)
         elif refs:
             job["message"] = "Sending the reference pictures to ComfyUI…"
             import hashlib
@@ -2148,7 +2587,14 @@ class ImageJobs:
                 if self.cancel.wait(0.6):
                     c.cancel(pid)
                     return
-                h = c.history(pid)
+                try:
+                    h = c.history(pid)
+                except OSError:
+                    # ComfyUI can stop answering for more than 10 s while Qwen's weights stream from RAM (chat model
+                    # loaded). That used to end the job with "TimeoutError: timed out" while ComfyUI went on to draw
+                    # the pictures, which were then never saved (Dec 2026, 3 times in helper.log). Keep waiting.
+                    job["message"] = "ComfyUI is busy and slow to answer; still waiting…"
+                    h = None
                 if h:
                     break
                 if job["status"] in ("queued", "loading"):
@@ -2207,16 +2653,34 @@ class ImageJobs:
 FIELDS = {"portrait": ("characterIcon", ICON_RE), "flag": ("characterFlag", FLAG_RE), "event": ("eventImage", IMAGE_RE)}
 
 
-def _template_meta(folder: Path, fallback: Path) -> str:
-    """The import settings of a single-sprite picture in the same folder (else the kind's main folder)."""
-    for d in (folder, fallback):
+def _template_meta(folder: Path, *fallbacks: Path) -> str:
+    """The import settings of a single-sprite picture in the same folder, else in each fallback folder and its
+    subfolders. (Art/Events keeps its pictures in country subfolders, all of them multi-sprite, so an event falls
+    back to Art/SuperEvents, Dec 2026.)"""
+    tried = set()
+    for d, deep in [(folder, False)] + [(f, True) for f in fallbacks]:
         if not d.exists():
             continue
-        for meta in sorted(d.glob("*.png.meta")):
+        for meta in sorted(d.rglob("*.png.meta") if deep else d.glob("*.png.meta")):
+            if meta in tried:
+                continue
+            tried.add(meta)
             text = meta.read_text(encoding="utf-8", errors="replace")
             if "textureType: 8" in text and re.search(r"^\s*spriteMode: 1\s*$", text, re.M):
                 return text
-    raise ImageError(f"no sprite settings to copy in {fallback}")
+    raise ImageError(f"no single-sprite picture to copy the import settings from in {folder} or "
+                     + ", ".join(str(f) for f in fallbacks))
+
+
+def _sprite_file_id(meta_text: str) -> str:
+    """The fileID that points at the picture's sprite: 21300000 for a single sprite; for a multi-sprite picture (Unity
+    gives new pictures in Art/Events those, Dec 2026) the id of its first sprite."""
+    if re.search(r"^\s*spriteMode: 2\s*$", meta_text, re.M):
+        m = (re.search(r"^\s*nameFileIdTable:\s*\n\s+[^\n:]+:\s*(-?\d+)\s*$", meta_text, re.M)
+             or re.search(r"^\s*213:\s*(-?\d+)\s*$", meta_text, re.M))
+        if m:
+            return m.group(1)
+    return "21300000"
 
 
 def put_in_game(app, body: dict) -> dict:
@@ -2238,13 +2702,18 @@ def put_in_game(app, body: dict) -> dict:
     dest = res / rel
     art_dir = res / imgs.icfg["kinds"][kind]["art"]
     art = imgs.art.fresh(0)
-    asset = (art.events if kind == "event" else art.leaders).get(target, {}).get("asset")
+    line = art.unified.get(target) if kind == "flag" and "@" in target else None
+    asset = line["asset"] if line else (art.events if kind == "event" else art.leaders).get(target, {}).get("asset")
     if not asset or not Path(asset).exists():
         raise ValueError(f"no asset file for {target}")
     asset = Path(asset)
     field, rx = FIELDS[kind]
     text = asset.read_bytes().decode("utf-8")
-    if not rx.search(text):
+    if line:
+        field = f"the flag of {line['leader'].split('/')[-1]}'s line under governments"
+        if not _unified_line_re(line["leader_guid"]).search(text.replace("\r\n", "\n")):
+            raise ImageError(f"{asset.name} has no governments line for {line['leader']} with a flag")
+    elif not rx.search(text):
         raise ImageError(f"{asset.name} has no {field} line")
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     hist = Path(ws.drafts_dir) / ".history"
@@ -2259,24 +2728,22 @@ def put_in_game(app, body: dict) -> dict:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     meta = Path(str(dest) + ".meta")
+    file_id = "21300000"
     if meta.exists():
-        guid = _GUID.search(meta.read_text(encoding="utf-8", errors="replace")).group(1)
+        meta_text = meta.read_text(encoding="utf-8", errors="replace")
+        guid = _GUID.search(meta_text).group(1)
+        file_id = _sprite_file_id(meta_text)
     else:
         guid = uuid.uuid4().hex
-        tpl = _template_meta(dest.parent, art_dir if kind != "event" or not info.get("super") else res / "Art" / "SuperEvents")
+        supers = res / "Art" / "SuperEvents"
+        fallbacks = [art_dir] if kind != "event" else [supers] if info.get("super") else [art_dir, supers]
+        tpl = _template_meta(dest.parent, *fallbacks, res / "Art")
         meta.write_text(_GUID.sub(f"guid: {guid}", tpl, count=1), encoding="utf-8", newline="\n")
-    # 2. The asset's field
-    new_ref = f"{{fileID: 21300000, guid: {guid}, type: 3}}"
-    m = rx.search(text)
-    changed_asset = not (m.group(3) == guid and m.group(2) == "21300000")
-    if changed_asset:
-        b = hist / "project" / asset.relative_to(Path(ws.repo)).as_posix()
-        b = b.with_name(f"{b.name}.{stamp}")
-        b.parent.mkdir(parents=True, exist_ok=True)
-        b.write_bytes(asset.read_bytes())
-        backups.append(str(b))
-        text = text[:m.start()] + m.group(1) + new_ref + text[m.end():]
-        asset.write_bytes(text.encode("utf-8"))
+    # 2. The asset's field (a unified flag: its line in the Unified Names asset)
+    changed_asset, b = (_point_unified_line(ws, asset, line["leader_guid"], guid, file_id, stamp) if line
+                        else _point_field(ws, asset, kind, guid, file_id, stamp))
+    if b:
+        backups.append(b)
     imgs.art.invalidate()
     # 3. Unity: an open editor with the bridge imports these two files now; otherwise Unity imports them when it next
     # gets focus / opens
@@ -2284,6 +2751,115 @@ def put_in_game(app, body: dict) -> dict:
     return {"file": f"Assets/Resources/{rel}", "replaced": replaced, "asset": asset.relative_to(Path(ws.repo)).as_posix(),
             "field": field, "guid": guid, "asset_changed": changed_asset, "backups": backups, "unity": unity,
             "size": list(info["game"])}
+
+
+def _point_field(ws, asset: Path, kind: str, guid: str, file_id: str, stamp: str) -> tuple[bool, str]:
+    """Points the asset's portrait / flag / event image field at the sprite (guid, file_id), backing the asset up to
+    WriterDrafts/.history/project first. Returns (whether it changed, the backup's path or "")."""
+    field, rx = FIELDS[kind]
+    text = asset.read_bytes().decode("utf-8")
+    m = rx.search(text)
+    if not m:
+        raise ImageError(f"{asset.name} has no {field} line")
+    if m.group(3) == guid and m.group(2) == file_id:
+        return False, ""
+    b = Path(ws.drafts_dir) / ".history" / "project" / asset.relative_to(Path(ws.repo)).as_posix()
+    b = b.with_name(f"{b.name}.{stamp}")
+    b.parent.mkdir(parents=True, exist_ok=True)
+    b.write_bytes(asset.read_bytes())
+    new_ref = f"{{fileID: {file_id}, guid: {guid}, type: 3}}"
+    asset.write_bytes((text[:m.start()] + m.group(1) + new_ref + text[m.end():]).encode("utf-8"))
+    return True, str(b)
+
+
+def _unified_line_re(leader_guid: str) -> re.Pattern:
+    """A Unified Names governments line's flag reference: "- leader: {...guid...}", its own indented lines up to
+    "flag: {...}" (an ideologies line starts "- ideology:", so it never matches)."""
+    return re.compile(r"^([ \t]*-[ \t]+leader:[ \t]*\{[^}\n]*guid:[ \t]*" + re.escape(leader_guid)
+                      + r"[^}\n]*\}[ \t]*\n(?:[ \t]+[^\s-][^\n]*\n)*?[ \t]+flag:[ \t]*)\{[^}\n]*\}", re.M)
+
+
+def _point_unified_line(ws, asset: Path, leader_guid: str, guid: str, file_id: str, stamp: str) -> tuple[bool, str]:
+    """Points a Unified Names asset's governments line (the leader's) flag at the sprite, backing the asset up to
+    WriterDrafts/.history/project first. Returns (whether it changed, the backup's path or "")."""
+    import unity_yaml as uy
+    raw = asset.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in raw else "\n"
+    text = raw.replace("\r\n", "\n")
+    m = _unified_line_re(leader_guid).search(text)
+    if not m:
+        raise ImageError(f"{asset.name} has no governments line for that leader with a flag")
+    new_ref = f"{{fileID: {file_id}, guid: {guid}, type: 3}}"
+    new = text[:m.start()] + m.group(1) + new_ref + text[m.end():]
+    if new == text:
+        return False, ""
+    lines = [g for g in uy.load(new).get("governments") or [] if isinstance(g, dict)
+             and uy.guid_of(g.get("leader")) == leader_guid]
+    if not lines or uy.guid_of(lines[0].get("flag")) != guid:
+        raise ImageError(f"couldn't set the flag in {asset.name}: it didn't read back")
+    b = Path(ws.drafts_dir) / ".history" / "project" / asset.relative_to(Path(ws.repo)).as_posix()
+    b = b.with_name(f"{b.name}.{stamp}")
+    b.parent.mkdir(parents=True, exist_ok=True)
+    b.write_bytes(asset.read_bytes())
+    asset.write_bytes(new.replace("\n", nl).encode("utf-8"))
+    return True, str(b)
+
+
+# Where the game keeps event pictures (Art/Events/<country>/..., Art/SuperEvents/...).
+EVENT_ART = ("Art/Events/", "Art/SuperEvents/")
+
+
+def event_art(app) -> dict:
+    """Every event and super event picture in the game, with the events that use each: the Images tab's Use a
+    picture the game has... (Dec 2026: an event could only get a picture by drawing one, even when another event's
+    picture fitted, such as the Pacific War's for Australia's America at War.)"""
+    ix = app.ws.ix
+    art = app.images.art.fresh()
+    used: dict[str, list[str]] = {}
+    for eid, a in art.events.items():
+        used.setdefault(a.get("image", ""), []).append(eid)
+    files = []
+    for rel in sorted(set(art.sprites.values()), key=str.lower):
+        if not rel.startswith(EVENT_ART):
+            continue
+        files.append({"file": rel, "super": rel.startswith("Art/SuperEvents/"),
+                      "used_by": [{"id": e, "title": (ix.events.get(e) or {}).get("title") or e}
+                                  for e in sorted(used.get(rel, []))]})
+    return {"files": files}
+
+
+def use_game_art(app, body: dict) -> dict:
+    """Points an event's image at a picture already in the game (Art/Events or Art/SuperEvents), which other events
+    may use too. Only the event's asset changes (backed up to WriterDrafts/.history first); the picture is left as
+    it is. A picture drawn for the event later is still saved under the event's own name (_event_file), so it never
+    replaces the shared one."""
+    target, rel = str(body.get("target") or ""), str(body.get("file") or "").replace("\\", "/")
+    ws = app.ws
+    if not rel.startswith(EVENT_ART) or ".." in rel:
+        raise ValueError(f"not one of the game's event pictures: {rel}")
+    f = Path(ws.ix.res) / rel
+    meta = Path(str(f) + ".meta")
+    if not f.exists():
+        raise ValueError(f"no picture {rel} in the game's art")
+    if not meta.exists():
+        raise ValueError(f"{rel} has no .meta yet: click into Unity once so it imports the picture, then try again")
+    if target not in ws.ix.events:
+        raise ValueError(f"no event {target}")
+    asset = app.images.art.fresh(0).events.get(target, {}).get("asset")
+    if not asset or not Path(asset).exists():
+        raise ValueError(f"no asset file for {target}")
+    asset = Path(asset)
+    meta_text = meta.read_text(encoding="utf-8", errors="replace")
+    m = _GUID.search(meta_text)
+    if not m:
+        raise ImageError(f"{meta.name} has no guid")
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    changed, backup = _point_field(ws, asset, "event", m.group(1), _sprite_file_id(meta_text), stamp)
+    app.images.art.invalidate()
+    asset_rel = asset.relative_to(Path(ws.repo)).as_posix()
+    unity = _refresh_unity(ws, [asset_rel], "the change") if changed else ""
+    return {"file": rel, "asset": asset_rel, "asset_changed": changed, "backups": [backup] if backup else [],
+            "unity": unity}
 
 
 def _refresh_unity(ws, files: list, what: str = "the picture") -> str:

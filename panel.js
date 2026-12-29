@@ -3,6 +3,14 @@
 
 export const VERSION = '1.0.0';
 
+// The writing aids for Yarn scenes (yarn_tools.js, shared with the DivSyn Writer). A helper started before they were
+// added doesn't serve that file: the page then works as it did, without them.
+let YT = null;
+try { YT = await import(new URL('./yarn_tools.js' + new URL(import.meta.url).search, import.meta.url).href); } catch { YT = null; }
+// The Event audit tab (event_audit.js), the same way: a helper started before it was added doesn't serve it, and the tab isn't there.
+let EA = null;
+try { EA = await import(new URL('./event_audit.js' + new URL(import.meta.url).search, import.meta.url).href); } catch { EA = null; }
+
 function h(tag, attrs = {}, ...children) {
     const el = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -106,7 +114,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     const pillDot = h('span', { class: 'bw-dot' });
     const pillText = h('span', { text: 'checking…' });
     const pill = h('span', { class: 'bw-pill', title: 'KoboldCpp' }, pillDot, pillText);
-    const TABS = [['scenes', 'Scenes'], ['paths', 'Paths'], ['events', 'Events'], ['countries', 'Countries'], ['characters', 'Characters'], ['images', 'Images'], ['export', 'Export'], ['help', 'Help']].filter(([id]) => !hosted || !['images', 'export'].includes(id));
+    const TABS = [['scenes', 'Scenes'], ['paths', 'Paths'], ['events', 'Events'], ['audit', 'Event audit'], ['countries', 'Countries'], ['characters', 'Characters'], ['images', 'Images'], ['export', 'Export'], ['help', 'Help']].filter(([id]) => (id !== 'audit' || EA) && (!hosted || !['images', 'export', 'audit'].includes(id)));
     const tabBtns = {};
     const tabs = h('div', { class: 'bw-tabs' }, TABS.map(([id, label]) => (tabBtns[id] = h('button', { class: 'bw-tab', onclick: () => switchTab(id) }, label))));
     const side = h('aside', { class: 'bw-side' });
@@ -124,7 +132,8 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     // ---- shared widgets ---------------------------------------------------------------------
     function problemList(box, problems, editor) {
         box.replaceChildren();
-        if (box === sc.problems) { sc.lastProblems = problems || []; renderScenePreview(); }
+        if (box === sc.problems && problems) problems = withPortraits(problems);
+        if (box === sc.problems) { sc.lastProblems = problems || []; renderScenePreview(); sc.aids?.refresh(); keepSoon('scene'); }
         if (!problems) return;
         if (!problems.length) {
             box.append(h('div', { class: 'bw-sub bw-ok', text: 'No problems found.' }));
@@ -135,8 +144,23 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         for (const p of problems) {
             box.append(h('div', { class: `bw-prob ${p.severity}`, title: 'Click to go to the line', onclick: () => (editor === ct.editor && ct.view === 'form') ? gotoBlockLine(p.line) : editor === sc.editor ? sceneGoto(p.line) : gotoLine(editor, p.line) },
                 h('span', { class: 'sev', text: p.severity }), h('span', { class: 'ln', text: p.line ? `line ${p.line}` : '' }),
-                h('span', {}, p.block ? h('b', { text: p.block + ': ' }) : null, p.message)));
+                h('span', {}, p.block ? h('b', { text: p.block + ': ' }) : null, p.message),
+                p.fix ? h('button', { class: 'bw-btn small', title: p.fix.title, onclick: e => { e.stopPropagation(); p.fix.run(); } }, p.fix.label) : null));
         }
+    }
+    // The portraits a scene still needs, among the checker's problems (yarn_tools.js works them out; each can be added from here).
+    function withPortraits(problems) {
+        const scene = sc.aids?.read(sceneText());
+        if (!scene?.plan.length) return problems;
+        const now = scene.plan.filter(f => !f.then), at = f => scene.lines[f.line - 1].speaker, short = new Set(scene.plan.map(at));
+        const canFix = state.scene.view === 'draft' && !sc.editor.readOnly;
+        const nm = id => aidPeople().person(id)?.name || id;
+        const mine = now.map(f => ({ severity: 'warning', line: f.line,
+            message: `${f.person.name}${f.guess ? ` (or whoever \u201c${at(f)}\u201d is)` : ''} speaks ${f.maybe ? 'and is on the stage only after some of the choices' : 'without being on the stage'}. They'd go on the ${f.slot}${f.out.length ? `, in place of ${f.out.map(nm).join(' or ')}` : ''}.`,
+            fix: canFix ? { label: `Put on the ${f.slot}`, title: `<<show_portrait ${f.slot} ${f.person.id}>> above line ${f.line}`, run: () => { sc.aids.refresh(); const x = sc.aids.state().plan.find(y => y.person.id === f.person.id && !y.then); if (x) sc.aids.addFix(x); checkScene(); } } : null }));
+        // A short name the plan knows ("Kennedy") isn't a stranger, whatever the checker says about it.
+        const rest = problems.filter(p => ![...short].some(s => p.message.startsWith(`'${s}'`) && p.message.includes('isn\'t a character in the game')));
+        return [...rest, ...mine];
     }
 
     function gotoLine(ta, line) {
@@ -240,6 +264,300 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         return t;
     }
 
+    // =============================== WRITING AIDS ==========================================
+    // What yarn_tools.js needs to know about this game: the commands (from the game's scripts), the flags, counters,
+    // events, wars... (/api/scene-kit) and the characters (the Characters tab's list). Read once, again after a save.
+    const kit = { data: null, asked: null, peopleFrom: null, people: null, attached: [] };
+    async function loadKit(force = false) {
+        if (!YT || (kit.data && !force)) return;
+        kit.asked ||= call('/api/scene-kit').then(d => { kit.data = d; }).catch(e => logTo(sc.log, 'The command list could not be read: ' + e.message)).finally(() => { kit.asked = null; });
+        await kit.asked;
+        refreshAids();
+    }
+    function refreshAids() {
+        kit.attached = kit.attached.filter(a => a.ta === sc.editor || a.ta.isConnected);
+        for (const a of kit.attached) a.aids.refresh();
+    }
+    let peopleWait = null;
+    const peopleReady = () => (peopleWait ||= loadCharacters().finally(() => { peopleWait = null; }));
+
+    const words = s => String(s).toLowerCase().split(/[\s\-]+/).filter(Boolean);
+    const NOBODY = { byId: new Map(), list: [], person: () => null, resolve: () => ({ person: null, how: 'none', guesses: [] }), matches: () => false };
+    // Who is who: by asset name, and by the name a line starts with (the same rule as the game's VNDialogueView: the
+    // speaker's label is the name, or part of it, of someone on the stage).
+    function aidPeople() {
+        if (!chr.loaded) {
+            if (!kit.peopleAsked) { kit.peopleAsked = true; peopleReady().then(() => { if (chr.loaded) refreshAids(); }); }
+            return NOBODY;
+        }
+        if (kit.peopleFrom === chr.list) return kit.people;
+        const byId = new Map(), byName = new Map();
+        const list = chr.list.map(c => ({ id: c.asset, name: c.name, key: c.key, iso: c.iso, leader: c.leader, badge: c.leader ? 'Leader' : 'Non-leader', cls: c.leader ? 'leader' : 'other',
+            icon: c.icon && !c.icon.startsWith('?') ? artUrl(c.icon) : '', pic: !!c.icon && !/ZZ_Unknown/i.test(c.icon), detail: [c.asset, c.country_name || state.catalog?.countries?.find(x => x.iso === c.iso)?.name].filter(Boolean).join(' \u00b7 ') }));
+        for (const p of list) {
+            byId.set(p.id.toLowerCase(), p);
+            const n = p.name.toLowerCase();
+            if (!byName.has(n)) byName.set(n, []);
+            byName.get(n).push(p);
+        }
+        const person = id => byId.get(String(id).toLowerCase()) || null;
+        const home = (p, iso) => !!iso && p.iso.split('_')[0] === iso;
+        const matches = (label, p) => { const low = label.trim().toLowerCase(), n = p.name.trim().toLowerCase(); return !!n && !!low && (n.includes(low) || low.includes(n)); };
+        const resolve = (label, onStage, iso, inScene = []) => {
+            const low = label.trim().toLowerCase();
+            for (const id of onStage) { const p = person(id); if (p && matches(label, p)) return { person: p, how: 'stage' }; }
+            const same = byName.get(low);
+            if (same) return { person: same.find(p => home(p, iso)) || same[0], how: 'name' };
+            for (const id of inScene) { const p = person(id); if (p && matches(label, p)) return { person: p, how: 'scene' }; }
+            const ws = words(low), last = ws[ws.length - 1];
+            const near = list.filter(p => { const n = words(p.name); return ws.every(w => n.includes(w)) || (home(p, iso) && last.length > 3 && n[n.length - 1] === last); });
+            const at = near.filter(p => home(p, iso));
+            const guesses = [...at.filter(p => p.leader), ...at.filter(p => !p.leader), ...near.filter(p => !home(p, iso))];
+            return { person: null, how: 'none', guesses: guesses.length > 6 && !home(guesses[0], iso) ? [] : at.length ? guesses.slice(0, Math.max(2, Math.min(6, at.length))) : guesses.slice(0, 2) };
+        };
+        kit.peopleFrom = chr.list;
+        kit.people = { byId, list, person, resolve, matches };
+        return kit.people;
+    }
+
+    // The aids on one text box. title(): the scene's or path's id, whose country and leader come first in every list.
+    function attachAids(ta, title, onInsertToggle) {
+        if (!YT) return null;
+        const iso = () => (title() || '').split('_')[0];
+        const near = v => { const t = (title() || '').split('_'); return t.length > 1 && v.startsWith(`${t[0]}_${t[1]}`) ? 0 : t[0] && v.startsWith(t[0] + '_') ? 2 : 6; };
+        const pairs = list => (list || []).map(([value, label]) => ({ value, label, rank: near(value) }));
+        const minor = () => (kit.data?.speakers || []).filter(([w]) => !aidPeople().resolve(w, [], iso()).person);
+        const asSpeaker = here => {
+            const on = new Set(here.map(i => String(i).toLowerCase()));
+            return [...aidPeople().list.map(p => ({ ...p, value: p.name, detail: p.detail + (on.has(p.id.toLowerCase()) ? ' \u00b7 on stage' : ''), rank: on.has(p.id.toLowerCase()) ? 0 : p.iso.split('_')[0] === iso() ? 2 : 6 })),
+                ...minor().map(([w, n]) => ({ value: w, badge: 'not in the game', cls: 'none', detail: `${n} line${n === 1 ? '' : 's'} in other scenes`, rank: 7 }))];
+        };
+        const slotOf = s => ({ 1: 'left', 2: 'right' }[s] || String(s).toLowerCase());
+        const game = {
+            indent: '\t',
+            offStage: 'so neither portrait is picked out',
+            slots: ['left', 'right'],
+            main() {         // the leader the scene belongs to: US_Nixon for US_Nixon_FreedomRiders
+                const t = (title() || '').split('_');
+                for (let n = t.length; n > 1; n--) { const p = aidPeople().person(t.slice(0, n).join('_')); if (p) return p.id; }
+                return null;
+            },
+            matches: (label, p) => aidPeople().matches(label, p),
+            showLine: (slot, p) => `<<show_portrait ${slot} ${p.id}>>`,
+            scene: () => title() || '',
+            skipped: () => (store('voices.' + (title() || '')) || '').split(' ').filter(Boolean),
+            skip(id, on) {
+                const ids = new Set(this.skipped());
+                if (on) ids.add(id); else ids.delete(id);
+                store('voices.' + (title() || ''), [...ids].join(' ') || null);
+            },
+            searchHint: 'Find a command, e.g. fate, counter, war\u2026',
+            commands: () => kit.data?.commands || [],
+            functions: () => kit.data?.functions || [],
+            person: id => aidPeople().person(id),
+            resolve: (label, here, inScene) => {
+                const r = aidPeople().resolve(label, here, iso(), inScene);
+                return r.person ? r : { ...r, known: (kit.data?.speakers || []).some(([w]) => w.toLowerCase() === label.trim().toLowerCase()) };
+            },
+            speakers: asSpeaker,
+            stage(cmd, args, slots) {
+                if (cmd === 'show_portrait' && args.length > 1) slots.set(slotOf(args[0]), new Set([aidPeople().person(args[1])?.id || args[1]]));
+                else if (cmd === 'hide_portrait') { if (slotOf(args[0] || 'all') === 'all') slots.clear(); else slots.delete(slotOf(args[0])); }
+                else if (cmd === 'clear_portraits') slots.clear();
+            },
+            items(kind, ctx) {
+                const d = kit.data;
+                if (!d) return [];
+                const there = s => [...(ctx.slots?.get(s) || [])].map(i => aidPeople().person(i)?.name || i).join(' or ');
+                if (kind === 'slot' || kind === 'slot_all') return [...['left', 'right'].map(s => ({ value: s, label: there(s) ? `${there(s)} is there` : 'free' })), ...(kind === 'slot_all' ? [{ value: 'all', label: 'both' }] : [])];
+                if (kind === 'portrait') return aidPeople().list.map(p => ({ ...p, value: p.id, label: p.name, show: p.name, rank: p.iso.split('_')[0] === iso() ? 2 : 6 }));
+                if (kind === 'speaker') return asSpeaker(ctx.onStage || []);
+                if (kind === 'flag') return pairs(d.flags);
+                if (kind === 'counter') return d.counters.map(c => ({ value: c.key, label: c.label, detail: c.max !== undefined ? `${c.min} to ${c.max}` : '', rank: Math.max(0, near(c.key) - (c.shown ? 1 : 0)) }));
+                if (kind === 'event') return pairs(d.events);
+                if (kind === 'path') return pairs(d.paths);
+                if (kind === 'node') return pairs(d.nodes);
+                if (kind === 'iso') return d.countries.map(([value, label]) => ({ value, label, rank: value === iso() ? 0 : 5 }));
+                if (kind === 'faction') return pairs(d.factions);
+                if (kind === 'war') return d.wars.map(w => ({ value: w.id, label: w.name, detail: w.sides.join(' against '), rank: near(w.id) }));
+                if (kind === 'side') {
+                    const w = d.wars.find(x => (ctx.args || []).some(a => String(a).toLowerCase() === x.id.toLowerCase()));
+                    return [...(w ? w.sides : ['', '']).map((n, i) => ({ value: String(i), label: n })), ...(ctx.name === 'end_war' ? [{ value: '-1', label: 'nobody wins' }] : [])];
+                }
+                return (d.used[ctx.name]?.[ctx.index] || []).map((value, i) => ({ value, rank: Math.min(9, i) }));
+            },
+            actions(c, tools) {
+                const p = c.person;
+                if (!p) return [{ label: 'Make a character', title: 'Opens a new character with this name in the Characters tab', run: () => { switchTab('characters'); peopleReady().then(() => newCharacter({ name: [...c.labels][0], iso: iso(), leader: false })); } }];
+                const show = side => ({ label: `Put on stage ${side}`, title: c.offStage ? `Adds the line above their first line without a portrait (line ${c.offLine})` : 'Adds the line after the cursor',
+                    run: () => c.offStage ? tools.insertAbove(c.offLine, [`<<show_portrait ${side} ${p.id}>>`]) : tools.insertLines([`<<show_portrait ${side} ${p.id}>>`]) });
+                return [show('left'), show('right'), { label: 'Open character', title: 'In the Characters tab', run: () => { switchTab('characters'); openCharacter(p.key); } }];
+            },
+        };
+        const aids = YT.attach(ta, game, { host: shell, onInsertToggle });
+        kit.attached.push({ ta, aids });
+        return aids;
+    }
+
+    // ---- unsaved text is kept in this browser (per scene and per draft) until it is saved
+    const KEEP = {
+        scene: { id: () => state.scene.streaming ? '' : state.scene.title, text: () => sceneText(), saved: () => state.scene.saved, box: () => sc.kept, from: () => state.scene.base,
+            put: t => { if (state.scene.view !== 'draft') setSceneView('draft'); sc.editor.value = t; state.scene.base = state.scene.otherBase; drawAge(); checkScene(); } },
+        content: { id: () => state.content.streaming || state.content.apart ? '' : state.content.name || '(new)', text: () => ct.editor.value, saved: () => state.content.saved, box: () => ct.kept,
+            put: async t => { ct.editor.value = t; ct.cur = null; markUnsaved(); await refreshForm(); checkDraft(); } },
+    };
+    const mark = s => { let x = 5381; for (let i = 0; i < s.length; i++) x = (x * 33 ^ s.charCodeAt(i)) >>> 0; return `${s.length}.${x}`; };
+    function keepNow(which) {
+        const k = KEEP[which], id = k.id();
+        clearTimeout(k.timer);
+        if (!id) return false;
+        const key = `buf.${which}.${id}`, text = k.text();
+        if (text === k.saved()) { if (!k.offered) store(key, null); return true; }
+        k.offered = false;
+        const was = keptBuf(which, id), same = was && was.text === text && was.base === mark(k.saved());       // kept again unchanged: typed when it was
+        const value = JSON.stringify({ text, base: mark(k.saved()), at: same ? was.at : Date.now(), from: k.from?.() || (same ? was.from : undefined) });
+        store(key, value);
+        return store(key) === value && id !== '(new)';
+    }
+    function keepSoon(which) { clearTimeout(KEEP[which].timer); KEEP[which].timer = setTimeout(() => keepNow(which), 500); }
+    function unkeep(which, id) { clearTimeout(KEEP[which].timer); KEEP[which].offered = false; if (id) store(`buf.${which}.${id}`, null); keptNote_(which, null); }
+    function keptBuf(which, id) { try { return JSON.parse(store(`buf.${which}.${id}`) || 'null'); } catch { return null; } }
+    // {text: what to show, other: the version not shown, stale: the saved one changed since, at}
+    function keptText(which, id, saved) {
+        clearTimeout(KEEP[which].timer);
+        KEEP[which].offered = false;
+        const b = keptBuf(which, id);
+        if (!b || b.text === saved) return null;
+        const stale = b.base !== mark(saved);
+        KEEP[which].offered = stale;
+        return { text: stale ? saved : b.text, other: stale ? b.text : saved, stale, at: b.at, from: b.from };
+    }
+    function keptNote_(which, kept) {
+        const k = KEEP[which], box = k.box();
+        box.style.display = kept ? '' : 'none';
+        if (!kept) { box.replaceChildren(); return; }
+        const when = new Date(kept.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+        box.replaceChildren(h('span', { class: 'grow', text: kept.stale ? `There is unsaved text from ${when}, from before the saved version changed.` : `Your unsaved text from ${when} is back.` }),
+            h('button', { class: 'bw-btn small', onclick: () => { k.offered = false; box.style.display = 'none'; k.put(kept.other); } }, kept.stale ? 'Use the unsaved text' : 'Go back to the saved version'),
+            h('button', { class: 'bw-btn small', onclick: () => { k.offered = false; box.style.display = 'none'; keepNow(which); } }, 'OK'));
+    }
+
+    // A draft that never got a name comes back with (new draft).
+    function keptNew() {
+        const kept = keptText('content', '(new)', '');
+        if (kept) { ct.editor.value = kept.text; ct.cur = null; markUnsaved(); refreshForm(); }
+        keptNote_('content', kept);
+    }
+
+    // ---- the Story panel beside a scene: what came before, what this scene sets, its developer notes
+    // A draft to write in: the Draft view in Edit mode, starting from the project's version if there is none yet.
+    function readyToWrite() {
+        if (!state.scene.title) { logTo(sc.log, 'Pick a scene first.'); return false; }
+        if (state.scene.view !== 'draft') setSceneView('draft');
+        if (sc.mode !== 'edit') setSceneMode('edit');
+        if (!sc.editor.value.trim()) {
+            sceneFromProject(state.scene.original);
+            logTo(sc.log, 'There was no draft yet, so it starts from the project\u2019s version.');
+            checkScene();
+        }
+        sc.aids.refresh();
+        return true;
+    }
+    function sceneInsert() { if (readyToWrite()) sc.aids.toggleInsert(); }
+    function startFromNotes() {
+        if (!state.scene.title) return;
+        if (sceneText().trim() && !confirm('Replace the draft in the editor with the project\u2019s notes?')) return;
+        setSceneView('draft');
+        sceneFromProject(state.scene.original.split('\n').map(l => l.replace(/(\s+#line:\w+)+\s*$/, '').replace(/^(\s*)Dev Note:\s*/i, '$1// Note: ')).join('\n'));
+        checkScene();
+    }
+    async function loadStory(title) {
+        sc.notesBtn.style.display = /^\s*Dev Note:/im.test(state.scene.original) ? '' : 'none';
+        if (!YT) return;
+        if (sc.ctx?.title !== title) { sc.ctx = null; drawStory(); }
+        try {
+            const c = await call(`/api/scene-context?title=${encodeURIComponent(title)}`);
+            if (state.scene.title === title) { sc.ctx = c; drawStory(); }
+        } catch (e) { sc.story.replaceChildren(h('div', { class: 'bw-sub', text: e.message })); }
+    }
+    function drawStory() {
+        sc.story.style.display = YT && sc.storyOn ? '' : 'none';
+        sc.storyBtn.classList.toggle('on', sc.storyOn);
+        if (!YT || !sc.storyOn) return;
+        const c = sc.ctx, tab = store('sc.storyTab') === 'notes' ? 'notes' : 'story';
+        const seg = h('div', { class: 'bw-seg' }, [['story', 'Story so far'], ['notes', 'Notes']].map(([id, label]) =>
+            h('button', { class: id === tab ? 'on' : '', onclick: () => { store('sc.storyTab', id); drawStory(); } }, label)));
+        const body = h('div', { class: 'bw-storybody' });
+        sc.story.replaceChildren(seg, body);
+        if (!state.scene.title) { body.append(h('div', { class: 'bw-sub', text: 'Pick a scene.' })); return; }
+        if (tab === 'notes') {
+            // The project's version, short: what still has to be written, and the options with what they do
+            let any = false;
+            for (const l of YT.parseLines(state.scene.original)) {
+                if (l.kind === 'say' && /^dev\s*note$/i.test(l.speaker)) body.append(h('p', { style: `margin-left:${l.indent * 3}px`, text: l.text }));
+                else if (l.kind === 'option') body.append(h('p', { class: 'opt', style: `margin-left:${l.indent * 3}px`, text: '\u25b8 ' + l.text }));
+                else if (l.kind === 'cmd' && !['show_portrait', 'hide_portrait', 'clear_portraits', 'wait'].includes(l.cmd)) body.append(h('p', { class: 'fx', style: `margin-left:${l.indent * 3}px`, text: `${l.cmd} ${l.rest}` }));
+                else continue;
+                any = true;
+            }
+            if (!any) body.append(h('div', { class: 'bw-sub', text: 'The project\u2019s version has no developer notes.' }));
+            return;
+        }
+        if (!c) { body.append(h('div', { class: 'bw-sub', text: 'Reading\u2026' })); return; }
+        const link = p => p.scene ? h('button', { class: 'bw-link', title: `${p.id} \u00b7 ${p.date}`, onclick: () => gotoScene(p.scene) }, p.name || p.id) : h('span', { title: p.id, text: p.name || p.id });
+        const st = p => h('span', { class: `bw-badge ${p.draft ? 'draft' : p.state}`, text: p.draft ? 'draft' : p.state === 'notes' ? 'dev notes' : p.state || 'no scene' });
+        const row = p => h('div', { class: 'bw-storyrow' }, link(p), h('span', { class: 'bw-sub', text: p.date }), st(p));
+        const ask = f => h('button', { class: 'bw-btn small', title: `Adds <<if flag("${f.key}")>> \u2026 <<endif>> at the cursor`, onclick: () => { if (readyToWrite()) sc.aids.insertLines([`<<if flag("${f.key}")>>`, '\t\u0001', '<<endif>>']); } }, '+ if');
+        const head = t => h('h4', { text: t });
+        if (c.path) {
+            body.append(h('div', {}, h('b', { text: c.path.leader_name || c.path.leader }), h('span', { class: 'bw-sub', text: ` \u00b7 ${c.path.written} of ${c.path.total} scenes written` })),
+                h('div', {}, h('button', { class: 'bw-btn small', onclick: () => gotoPath(c.path) }, 'Show in the tree')));
+            body.append(head('Before this scene'));
+            if (!c.before.length) body.append(h('div', { class: 'bw-sub', text: 'Nothing: this path has no prerequisites.' }));
+            for (const p of c.before) body.append(row(p), ...(p.either ? [h('div', { class: 'bw-sub', text: 'Maybe: another path can be done instead.' })] : []),
+                ...p.sets.flatMap(f => f.options.map(o => h('div', { class: 'bw-storyflag' }, h('div', { class: 'grow' }, h('div', { text: o || 'Always' }), h('code', { text: f.key })), ask(f)))));
+        } else body.append(h('div', { class: 'bw-sub', text: 'Not a path\u2019s scene, so nothing is known about what comes before it.' }));
+        body.append(head('What this scene sets'));
+        if (!c.sets.length) body.append(h('div', { class: 'bw-sub', text: 'No flags.' }));
+        for (const f of c.sets) {
+            const by = f.readers.map(r => r.kind === 'scene' ? h('button', { class: 'bw-link', onclick: () => gotoScene(r.id) }, r.name || r.id) : h('span', { text: `${r.kind} ${r.name || r.id}` }));
+            body.append(h('div', { class: 'bw-storyflag' }, h('div', { class: 'grow' }, h('code', { text: f.key }),
+                h('div', { class: 'bw-sub' }, by.length ? 'Matters in: ' : 'Nothing asks for it yet.', ...by.flatMap((b, i) => i ? [', ', b] : [b])))));
+        }
+        if (c.after.length) body.append(head('After it'), ...c.after.map(row));
+        if (c.excludes.length) body.append(head('Rules out'), ...c.excludes.map(row));
+    }
+    // A scene opened from the tree, a path's form or the Story panel, with the lists on the left set to it.
+    async function gotoScene(title) {
+        const c = state.catalog.scenes.find(x => x.files.some(f => f.nodes.some(n => n.title === title)));
+        if (!c) { logTo(state.tab === 'scenes' ? sc.log : ct.log, `${title} has no scene in the project yet.`); return; }
+        const f = c.files.find(x => x.nodes.some(n => n.title === title));
+        switchTab('scenes');
+        store('sc.country', c.tag);
+        store('sc.file', f.file);
+        sc.country.value = c.tag;
+        fillSceneFiles();
+        await openScene(title);
+        sc.list.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+    }
+    function gotoPath(p) {
+        pa.country.value = p.iso;
+        store('pa.country', pa.country.value);
+        options(pa.leader, leaderItems(pa.country.value, false), p.leader);
+        store('pa.leader', pa.leader.value);
+        pa.mark = p.id;
+        switchTab('paths');
+    }
+    // The scene box of a new path, with the same aids.
+    function pathSceneBox(m) {
+        const ta = bindArea(m, 'scene', { rows: 12, class: 'mono', spellcheck: 'false', placeholder: 'The scene that opens when the path is done. Empty: the export writes a developer-note scene.' });
+        const aids = attachAids(ta, () => m.id, on => btn.classList.toggle('primary', on));
+        const btn = h('button', { class: 'bw-btn', title: 'Add a command, a line or a condition on a new line', onclick: () => aids.toggleInsert() }, '+ Insert');
+        if (!aids) return [ta];
+        loadKit();
+        return [h('div', { class: 'bw-row' }, btn), aids.strip, aids.insertPanel, ta, aids.status];
+    }
+
     // =============================== SCENES ================================================
     const sc = {};
     sc.country = h('select', { onchange: () => { store('sc.country', sc.country.value); fillSceneFiles(); } });
@@ -250,34 +568,104 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     sc.list = h('div', { class: 'bw-list' });
     sc.info = h('div', { class: 'bw-info', text: 'Pick a scene.' });
     sc.brief = h('textarea', { rows: 5, placeholder: 'Optional: what to emphasise, the mood, who else is in the room, how it should land. Ask for new options here too ("add an extreme option", "add a middle way to question 2"). The node, the path, the country\u2019s design note and its stats are sent automatically.' });
+    // Two ways to write a scene (Dec 2026): plain narration in the third person, or a visual novel that is mostly dialogue. The
+    // lengths mean different things in each, so their labels follow the style.
+    const LENGTHS = {
+        narration: { lines: ['Short (3-5 text boxes)', 'Medium (5-7 text boxes)', 'Long (9-11 text boxes)'], branches: ['Full (2 text boxes)', 'Long (3-4 text boxes)', 'Short (1 text box)'] },
+        novel: { lines: ['Short (20-35 lines)', 'Medium (30-50 lines)', 'Long (50-80 lines)'], branches: ['Full (6-12 lines, with push-back)', 'Long (10-18 lines)', 'Short (1-3 lines, faster)'] },
+    };
+    // Two more, offered when the helper knows them (status.scene_modes): Build on my draft, for a scene that is written (the model
+    // tags, the designer decides, the code puts it together), and Event, which writes from the notes with real events from the
+    // reference folder as its examples (scene_event.py) and gives three drafts to pick from.
+    const STYLES = [['build', 'Build on my draft (keeps your words)'], ['event', 'Event, told the way TNO and Red Flood tell theirs'], ['narration', 'Narration (third person, little or no dialogue)'], ['novel', 'Visual novel (mostly dialogue)']];
+    sc.style = h('select', { title: 'Build on my draft: the model marks what to keep, trim or cut in what you wrote, you decide, and it only adds what is missing. Event: written from your notes, with real events from TNO and Red Flood in front of the model as examples; you pick one of three. Narration: tells what happened and what has to be decided, in plain third person. Visual novel: people talk, thirty lines or more.', onchange: () => { if (sc.style.value !== 'build') store('sc.style', sc.style.value); styleLabels(); } });
+    sc.modes = null;
+    // After the first status, and again when the helper was restarted with another version.
+    function setStyles(modes) {
+        if (sc.modes === modes.join()) return;
+        sc.modes = modes.join();
+        const keep = sc.style.value;
+        sc.style.replaceChildren(...STYLES.filter(([v]) => !['build', 'event'].includes(v) || modes.includes(v)).map(([v, t]) => h('option', { value: v, text: t })));
+        if ([...sc.style.options].some(o => o.value === keep)) sc.style.value = keep; else pickStyle();
+        styleLabels();
+    }
+    // A written scene opens on Build, so that Generate never writes over the designer's text by itself; notes open on the style used last.
+    function pickStyle() {
+        const has = v => [...sc.style.options].some(o => o.value === v);
+        const mine = state.scene.title ? (sceneText().trim() || state.scene.original || '') : '';
+        sc.style.value = has('build') && proseLines(mine) >= 4 && !/Dev Note:/.test(mine) ? 'build' : has(store('sc.style')) ? store('sc.style') : 'narration';
+        styleLabels();
+    }
+    const proseLines = text => String(text).split('\n').filter(l => l.trim() && !/^\s*(<<|->|\/\/|title:|---|===|Dev Note)/.test(l)).length;
+    sc.planOther = h('div', { class: 'bw-sub', style: 'display:none', text: 'This plan was made for the other writing style. Press Clear, or Plan first for a new one.' });
+    function styleLabels() {
+        const v = sc.style.value, own = v === 'event' || v === 'build';
+        if (sc.planBox) {
+            for (const el of [sc.planBox, sc.linesBox, sc.branchBox, sc.newBox, sc.g.prev]) el.style.display = own ? 'none' : '';
+            sc.eventBox.style.display = v === 'event' ? '' : 'none';
+            sc.buildBox.style.display = v === 'build' ? '' : 'none';
+            sc.thinkRow.style.visibility = own ? 'hidden' : '';
+            sc.g.gen.textContent = v === 'event' ? 'Write three drafts' : v === 'build' ? 'Mark up my draft' : 'Generate';
+        }
+        if (own) return;
+        const l = LENGTHS[v];
+        [...sc.lines.options].forEach((o, i) => { o.textContent = l.lines[i]; });
+        [...sc.branches.options].forEach((o, i) => { o.textContent = l.branches[i]; });
+        planStyle();
+    }
+    // A plan with a POV line is a visual novel's, one with a SITUATION line is for narration.
+    function planStyle() {
+        if (!['narration', 'novel'].includes(sc.style.value)) return;
+        const other = sc.style.value === 'narration' ? /^\s*POV\s*:/m : /^\s*SITUATION\s*:/m;
+        sc.planOther.style.display = other.test(sc.plan.value) ? '' : 'none';
+    }
     sc.lines = h('select', {}, [['20-35', 'Short (20-35 lines)'], ['30-50', 'Medium (30-50 lines)'], ['50-80', 'Long (50-80 lines)']].map(([v, t]) => h('option', { value: v, text: t })));
     sc.lines.value = store('sc.lines') || '30-50';
     sc.lines.addEventListener('change', () => store('sc.lines', sc.lines.value));
     sc.temp = tempInput('sc.temp');
     sc.allowNew = h('input', { type: 'checkbox', onchange: () => store('sc.allowNew', sc.allowNew.checked ? '1' : '0') });
     sc.allowNew.checked = store('sc.allowNew') === '1';
-    sc.branches = h('select', { title: 'After each option, the others react to that choice: push back, argue, approve, press for more' },
+    // Shown while the loaded model can think (KoboldCpp started with --jinjathink false): slower, and the better scenes.
+    sc.think = h('input', { type: 'checkbox', onchange: () => store('sc.think', sc.think.checked ? '1' : '0') });
+    sc.think.checked = store('sc.think') !== '0';
+    sc.thinkRow = h('label', { class: 'bw-row bw-sub', style: 'display:none', title: 'Before each part, the model thinks about who is in the room, what they want and what was already said. The scene holds together better and takes about twice as long.' },
+        sc.think, 'Think before each part (better, about twice as slow)');
+    sc.branches = h('select', { title: 'What is written under each option. Narration: what was done and what came of it. Visual novel: the others react to the choice, push back, argue, approve.' },
         [['full', 'Full (6-12 lines, with push-back)'], ['long', 'Long (10-18 lines)'], ['short', 'Short (1-3 lines, faster)']].map(([v, t]) => h('option', { value: v, text: t })));
     sc.branches.value = store('sc.branches') || 'full';
     sc.branches.addEventListener('change', () => store('sc.branches', sc.branches.value));
-    sc.g = genControls(() => generateScene(), () => previewPrompt({ kind: 'scene', title: state.scene.title, brief: sc.brief.value, lines: sc.lines.value, allow_new: sc.allowNew.checked, branches: sc.branches.value }));
+    sc.g = genControls(() => sc.style.value === 'build' ? openBuild() : sc.style.value === 'event' ? writeDrafts() : generateScene(), () => previewPrompt({ kind: 'scene', title: state.scene.title, brief: sc.brief.value, lines: sc.lines.value, style: sc.style.value, allow_new: sc.allowNew.checked, branches: sc.branches.value, plan: sc.plan.value }));
     allGen.push(sc.g);
+    // People and world (Dec 2026): when the scene is set, how each person in it talks, and the notes on the world and the
+    // country that go to the model with it. All of them are text files in the tool's guide folder, edited here.
+    sc.guide = h('div', { class: 'bw-guide', style: 'display:none' });
+    sc.plan = h('textarea', { rows: 7, spellcheck: 'false', placeholder: 'Empty: Generate plans the scene by itself. Press Plan first to see and change the plan before anything is written.' });
+    sc.plan.addEventListener('input', () => keepPlan());
+    sc.planFirst = h('button', { class: 'bw-btn small', title: 'Writes only the plan: what the scene is about, who wants which answer and why, what happens after each answer', onclick: () => planScene() }, 'Plan first');
+    sc.planClear = h('button', { class: 'bw-btn small', title: 'Generate makes a new plan of its own', onclick: () => { sc.plan.value = ''; keepPlan(); } }, 'Clear');
+    sc.planUsed = h('button', { class: 'bw-btn small', style: 'display:none', title: 'Puts the plan the last draft was written from in the box, to change and use again', onclick: () => { sc.plan.value = state.scene.usedPlan || ''; keepPlan(); } }, 'Show the plan it used');
+    allGen.push({ gen: sc.planFirst, stop: { disabled: true } });
+    const planBox = sc.planBox = h('div', { class: 'bw-field' }, h('label', { text: 'Plan (optional)' }), sc.plan, sc.planOther, h('div', { class: 'bw-row', style: 'flex-wrap:wrap' }, sc.planFirst, sc.planUsed, sc.planClear));
+    sc.eventBox = h('div', { class: 'bw-sub', style: 'display:none', text: 'Written from your developer notes (and the brief, if you add one). The examples in front of the model are real events by the writers of TNO and Red Flood, from the text files in the writer\u2019s reference folder. You get up to three drafts to pick from (one that still reads like AI after four tries is left out). The one you use is then cut into short text boxes, a sentence or two each, and whatever is said in it goes to the person who says it. It is at its best when the notes have a scene and people in them; with only a sentence or two, Narration is the safer choice.' });
+    sc.buildBox = h('div', { class: 'bw-sub', style: 'display:none', text: 'The model tags every sentence of your scene (keep, trim, move, cut). You change what you like and say what should be added, if anything. What you keep stays word for word, and nothing is replaced until you say so.' });
+    sc.linesBox = h('div', { class: 'bw-row' }, h('div', { class: 'grow' }, field('Length', sc.lines)), h('div', { style: 'width:90px' }, field('Temp.', sc.temp)));
+    sc.branchBox = field('What follows each option', sc.branches);
+    sc.newBox = h('label', { class: 'bw-row bw-sub', title: 'Existing options always keep their flags and counters. New options are planned from your brief first (text, a flag of their own, counters on the scene\u2019s scale), then written into the scene after the existing ones, with their own aftermath. A brief that plainly asks for an option ("add an extreme option") does this even when unticked; tick it when your wording is less direct.' },
+        sc.allowNew, 'Add the new options my brief asks for (each with its own flag and counters)');
     const sceneSide = hosted ? h('div', { class: 'bw-col' },
         field('Country', sc.country), field('File', sc.file),
         h('label', { class: 'bw-row bw-sub' }, sc.onlyNotes, 'Only scenes that are still developer notes'),
         sc.list, sc.info) : h('div', { class: 'bw-col' },
         field('Country', sc.country), field('File', sc.file),
         h('label', { class: 'bw-row bw-sub' }, sc.onlyNotes, 'Only scenes that are still developer notes'),
-        sc.list, sc.info, field('Brief', sc.brief),
-        h('div', { class: 'bw-row' }, h('div', { class: 'grow' }, field('Length', sc.lines)), h('div', { style: 'width:90px' }, field('Temp.', sc.temp))),
-        field('What follows each option', sc.branches),
-        h('label', { class: 'bw-row bw-sub', title: 'Existing options always keep their flags and counters. New options are planned from your brief first (text, a flag of their own, counters on the scene’s scale), then written into the scene after the existing ones, with their own aftermath. A brief that plainly asks for an option ("add an extreme option") does this even when unticked; tick it when your wording is less direct.' },
-            sc.allowNew, 'Add the new options my brief asks for (each with its own flag and counters)'),
+        sc.list, sc.info, sc.guide, field('Writing style', sc.style), field('Brief', sc.brief), planBox, sc.eventBox, sc.buildBox,
+        sc.linesBox, sc.branchBox, sc.newBox,
+        sc.thinkRow,
         sc.g.row);
 
     sc.title = h('div', { class: 'bw-sub', text: '' });
     sc.viewDraft = h('button', { class: 'on', onclick: () => setSceneView('draft') }, 'Draft');
-    sc.viewOrig = h('button', { onclick: () => setSceneView('original') }, 'Project');
+    sc.viewOrig = h('button', { onclick: () => state.scene.streaming ? logTo(sc.log, 'The model is still writing. The project\u2019s version can be shown when it is done.') : setSceneView('original') }, 'Project');
     sc.editor = h('textarea', { class: 'bw-editor wrap', spellcheck: 'false', placeholder: hosted ? 'Press "Start from the project\u2019s version" to write this scene.' : 'Generate a draft, or press "Start from the project\u2019s version" to edit by hand.' });
     sc.problems = h('div', { class: 'bw-problems' });
     sc.log = h('div', { class: 'bw-log' });
@@ -286,7 +674,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     sc.apply = hosted
         ? h('button', { class: 'bw-btn primary', onclick: () => applyScene(), title: 'Writes this node into its .yarn file on your branch on GitHub (Cole takes it into the game when he merges your work).' }, 'Save into the game')
         : h('button', { class: 'bw-btn primary', onclick: () => applyScene(), title: 'Writes this node into its .yarn file in the project (backed up first). If Unity is open, it imports it straight away and reports Yarn errors.' }, 'Publish to Unity');
-    sc.copy = h('button', { class: 'bw-btn', onclick: () => { setSceneView('draft'); sc.editor.value = state.scene.original; checkScene(); } }, 'Start from the project\u2019s version');
+    sc.copy = h('button', { class: 'bw-btn', onclick: () => { setSceneView('draft'); sceneFromProject(state.scene.original); checkScene(); } }, 'Start from the project\u2019s version');
     // Preview (Dec 2026): the scene as it plays (portraits, who speaks, options, what each option does) instead of the
     // Yarn text, like the Divinity Syndrome Yarn Writer's. It shows whichever text Draft / Project shows.
     sc.mode = store('sc.mode') === 'preview' ? 'preview' : 'edit';
@@ -295,10 +683,22 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     sc.preview = h('div', { class: 'bw-scpv', style: sc.mode === 'preview' ? '' : 'display:none' });
     if (sc.mode === 'preview') sc.editor.style.display = 'none';
     sc.lastProblems = [];
+    // Writing aids (Dec 2026): who is speaking (Leader / Non-leader), autocomplete, + Insert, and the Story panel beside it.
+    sc.aids = attachAids(sc.editor, () => state.scene.title, on => sc.insertBtn.classList.toggle('primary', on));
+    sc.insertBtn = h('button', { class: 'bw-btn', title: 'Add a command, a line or a condition on a new line: pick it, fill in its variables', onclick: () => sceneInsert() }, '+ Insert');
+    sc.notesBtn = h('button', { class: 'bw-btn', title: 'Start a draft from the project\u2019s version with its developer notes turned into // comments: write under each one (comments are never shown in the game)', onclick: () => startFromNotes() }, 'Notes as comments');
+    sc.storyBtn = h('button', { class: 'bw-btn', title: 'What came before this scene, what it sets, and its developer notes', onclick: () => { sc.storyOn = !sc.storyOn; store('sc.story', sc.storyOn ? '1' : '0'); drawStory(); } }, 'Story');
+    sc.storyOn = store('sc.story') !== '0' && innerWidth > 1100 || store('sc.story') === '1';
+    sc.story = h('aside', { class: 'bw-story', style: YT && sc.storyOn ? null : 'display:none' });
+    sc.kept = h('div', { class: 'bw-kept', style: 'display:none' });
+    sc.age = h('div', { class: 'bw-kept bw-old', style: 'display:none' });
+    sc.editor.addEventListener('input', () => keepSoon('scene'));
     const sceneWork = h('div', { class: 'bw-col', style: 'display:flex;flex-direction:column;gap:10px;flex:1;min-height:0' },
-        h('div', { class: 'bw-toolbar' }, h('div', { class: 'bw-seg' }, sc.viewDraft, sc.viewOrig), h('div', { class: 'bw-seg' }, sc.modeEdit, sc.modePreview), sc.copy, h('span', { class: 'sep' }),
+        h('div', { class: 'bw-toolbar' }, h('div', { class: 'bw-seg' }, sc.viewDraft, sc.viewOrig), h('div', { class: 'bw-seg' }, sc.modeEdit, sc.modePreview), sc.aids ? sc.insertBtn : null, sc.copy, sc.notesBtn, h('span', { class: 'sep' }), YT ? sc.storyBtn : null,
             sc.check, sc.save, sc.apply, hosted ? null : h('button', { class: 'bw-btn', onclick: () => call('/api/open-folder', { which: 'scenes' }) }, 'Open folder')),
-        sc.title, sc.editor, sc.preview, sc.problems, sc.log);
+        sc.title, sc.kept, sc.age,
+        h('div', { class: 'bw-scrow' }, h('div', { class: 'bw-sccol' }, sc.aids?.strip, sc.aids?.insertPanel, sc.editor, sc.preview, sc.aids?.status), sc.story),
+        sc.problems, sc.log);
 
     function fillSceneCountries() {
         const list = state.catalog.scenes;
@@ -323,7 +723,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             if (sc.onlyNotes.checked && n.state !== 'notes' && !n.draft) continue;
             const item = h('div', { class: 'bw-item' + (n.title === state.scene.title ? ' on' : ''), onclick: () => openScene(n.title) },
                 h('span', { class: 'id', text: n.title }), h('span', { class: 'nm grow', text: n.name }),
-                n.draft ? h('span', { class: 'bw-badge draft', text: 'draft' }) : null,
+                !n.draft ? null : n.old ? h('span', { class: 'bw-badge draft old', text: n.old === 'maybe' ? 'old draft?' : 'old draft', title: n.old === 'maybe' ? 'The project\u2019s version may be newer than this draft' : 'The project\u2019s version is newer than this draft' }) : h('span', { class: 'bw-badge draft', text: 'draft' }),
                 h('span', { class: `bw-badge ${n.state}`, text: n.state === 'notes' ? 'dev notes' : n.state }));
             sc.list.append(item);
         }
@@ -341,6 +741,9 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         state.scene.view = v;
         sc.viewDraft.classList.toggle('on', v === 'draft');
         sc.viewOrig.classList.toggle('on', v === 'original');
+        if (v === 'original') sc.aids?.toggleInsert(false);
+        sc.aids?.refresh();
+        drawAge();
         renderScenePreview();
     }
 
@@ -351,6 +754,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         sc.modePreview.classList.toggle('on', m === 'preview');
         sc.editor.style.display = m === 'edit' ? '' : 'none';
         sc.preview.style.display = m === 'preview' ? '' : 'none';
+        if (sc.aids) { sc.aids.status.style.display = m === 'edit' ? '' : 'none'; if (m === 'preview') sc.aids.toggleInsert(false); }
         renderScenePreview();
     }
 
@@ -360,7 +764,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         if (!chr.loaded) {
             if (!sc.peopleAsked) {
                 sc.peopleAsked = true;
-                loadCharacters().then(() => { if (chr.loaded) renderScenePreview(); });
+                peopleReady().then(() => { if (chr.loaded) renderScenePreview(); });
             }
             return new Map();
         }
@@ -391,10 +795,12 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         }
         const people = scenePeople();
         const slots = new Map();         // 'left' / 'right' -> asset name
+        const scene = chr.loaded ? sc.aids?.read(text) : null;        // the same, following each option and if on its own
         const who = asset => people.get(String(asset).toLowerCase()) || { name: asset, asset, icon: '' };
         const face = (p, cls) => p.icon ? h('img', { class: 'bw-pv-face ' + (cls || ''), src: artUrl(p.icon), loading: 'lazy', alt: '', onerror: e => { e.target.style.display = 'none'; } }) : null;
         // A speaker on the stage: "Richard Nixon:", "Nixon:" or "Richard:" for US_Nixon (Richard Nixon).
-        const onStage = speaker => {
+        const onStage = (speaker, ln) => {
+            if (scene) { const r = scene.who[ln - 1]; return r?.how === 'stage' ? who(r.person.id) : null; }
             const s = speaker.trim().toLowerCase();
             for (const asset of slots.values()) {
                 const p = who(asset);
@@ -481,9 +887,11 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
                 if (m && /^dev\s*note$/i.test(m[1].trim())) {
                     el = h('div', { class: 'bw-pv-dev' }, h('span', { class: 'bw-pv-devtag', text: 'Dev note' }), h('span', { text: m[2] }));
                 } else if (m) {
-                    const p = onStage(m[1]);
+                    const p = onStage(m[1], ln);
+                    const known = scene ? scene.who[i] : YT && aidPeople().resolve(m[1].trim(), [...slots.values()]);
+                    const tag = !known || !chr.loaded ? null : known.person && known.how !== 'guess' ? h('span', { class: 'yt-badge ' + known.person.cls, text: known.person.badge }) : h('span', { class: 'yt-badge none', text: 'not in the game' });
                     el = h('div', { class: 'bw-pv-say' }, p ? face(p, 'tiny') : null,
-                        h('div', {}, h('div', { class: 'bw-pv-name', text: m[1].trim() }), h('div', { text: m[2] })));
+                        h('div', {}, h('div', { class: 'bw-pv-name' }, m[1].trim(), ' ', tag), h('div', { text: m[2] })));
                 } else {
                     el = h('div', { class: 'bw-pv-narr', text: s });
                 }
@@ -519,35 +927,133 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     }
 
     function sceneText() { return state.scene.view === 'draft' ? sc.editor.value : (state.scene.draftBuffer ?? ''); }
-    function sceneDirty() { return state.scene.title && sceneText() !== state.scene.saved; }
+    function sceneDirty() { return state.scene.title && !state.scene.streaming && sceneText() !== state.scene.saved; }
 
+    // ---- a draft older than the project's version (draft_age.py). state.scene.base: the project's text the draft in the
+    // editor was made from (a mark, or 'newer' / 'maybe' when it was already behind); state.scene.age.now: the project's
+    // text the page has. They differ when the project's scene changed after the draft was made.
+    const plain = s => String(s || '').replace(/\r\n/g, '\n').split('\n').map(l => l.replace(/[ \t]+#line:\w+/g, '').trimEnd()).join('\n').trim();
+    function sceneOld() {
+        const s = state.scene;
+        if (!s.title || !s.age || !s.base || s.base === s.age.now) return '';
+        const text = plain(sceneText());
+        return !text || text === plain(s.original) ? '' : s.base === 'maybe' ? 'maybe' : 'newer';
+    }
+    function sceneFromProject(text) { sc.editor.value = text; if (state.scene.age) state.scene.base = state.scene.age.now; drawAge(); }
+    function drawAge() {
+        const old = sceneOld(), s = state.scene;
+        sc.age.style.display = old ? '' : 'none';
+        if (!old) { sc.age.replaceChildren(); return; }
+        const day = s.age.saved ? new Date(s.age.saved * 1000).toLocaleDateString([], { dateStyle: 'medium' }) : '';
+        sc.age.replaceChildren(h('span', { class: 'grow' }, h('b', { text: old === 'maybe' ? 'The project\u2019s version may be newer than this draft. ' : 'The project\u2019s version is newer than this draft. ' }),
+            `${old === 'maybe' ? 'The scene\u2019s file changed after the draft was made, or the draft came from another computer' : 'It changed after the draft was made'}${day ? ` (draft last saved ${day})` : ''}. Publishing would put the draft\u2019s older text in its place.`),
+            s.view === 'draft' ? h('button', { class: 'bw-btn small', onclick: () => sc.viewOrig.click() }, 'See the project\u2019s version')
+                : h('button', { class: 'bw-btn small', onclick: () => setSceneView('draft') }, 'Back to the draft'),
+            h('button', { class: 'bw-btn small', title: 'Puts the project\u2019s text in the editor (the saved draft stays as it is until you save)', onclick: () => {
+                if (sceneDirty() && !confirm('Replace the unsaved text in the editor with the project\u2019s version?')) return;
+                setSceneView('draft'); sceneFromProject(state.scene.original); checkScene();
+            } }, 'Use the project\u2019s version'),
+            h('button', { class: 'bw-btn small', title: 'You\u2019ve checked it: no more warning, until the project\u2019s version changes again', onclick: () => draftIsFine() }, 'My draft is fine'));
+    }
+    async function draftIsFine() {
+        const s = state.scene;
+        s.base = s.age.now;
+        if (s.otherSaved) s.otherBase = s.age.now;         // the saved draft, offered beside the unsaved text
+        drawAge();
+        if (sceneDirty()) keepNow('scene');
+        try {
+            if (s.saved) { await call('/api/draft-fine', { title: s.title, now: s.age.now }); refreshCatalog(); }
+        } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
+    }
+    // The project's text, as the helper has it now.
+    function setOriginal(s, text) {
+        s.original = text;
+        if (state.scene === s && s.view === 'original') { sc.editor.value = text; renderScenePreview(); }
+    }
+    // The helper's answer about the draft it just saved; the project's text is read again if it changed meanwhile.
+    async function sceneAge(s, age) {
+        if (!age) return;
+        const changed = age.now !== s.age?.now;
+        s.age = age;
+        s.base = age.base;
+        if (changed) {
+            const d = await call(`/api/node?title=${encodeURIComponent(s.title)}`);
+            setOriginal(s, d.original);
+            if (d.age) { s.age = d.age; s.base = d.age.base; }
+        }
+        if (state.scene === s) drawAge();
+    }
+    // `text` is now the saved draft of scene s, which may no longer be the open one: an answer can take a while (Unity, the
+    // model), and by then the editor and its unsaved text can belong to another scene. False if s isn't open any more.
+    function sceneSaved(s, text) {
+        s.saved = text;
+        if (state.scene === s) {
+            unkeep('scene', s.title);
+            sc.title.textContent = sc.title.textContent.replace(/ \(no draft yet.*\)$/, ' (draft saved)');
+            if (sceneDirty()) keepNow('scene');            // typed since
+            return true;
+        }
+        if (keptBuf('scene', s.title)?.text === text) store(`buf.scene.${s.title}`, null);
+        return false;
+    }
+
+    let opening = 0;
     async function openScene(title, { force = false } = {}) {
-        if (!force && title !== state.scene.title && sceneDirty() && !confirm('The open scene draft has unsaved changes. Discard them?')) return;
+        // Unsaved text is kept in this browser and comes back with the scene; ask only where it can't be kept.
+        if (!force && title !== state.scene.title && sceneDirty() && !keepNow('scene') && !confirm('The open scene draft has unsaved changes. Discard them?')) return;
+        const turn = ++opening;
         try {
             const d = await call(`/api/node?title=${encodeURIComponent(title)}`);
-            state.scene = { title, original: d.original, saved: d.draft || '', view: 'draft', draftBuffer: undefined, file: d.file };
+            if (turn !== opening) return;               // another scene was clicked meanwhile
+            if (!force && title !== state.scene.title && sceneDirty()) keepNow('scene');       // typed while it loaded
+            state.scene = { title, original: d.original, saved: d.draft || '', view: 'draft', draftBuffer: undefined, file: d.file, age: d.age || null, base: d.age?.base };
             sc.viewDraft.classList.add('on'); sc.viewOrig.classList.remove('on');
             sc.editor.readOnly = false;
-            sc.editor.value = d.draft || '';
+            const kept = keptText('scene', title, d.draft || '');
+            sc.editor.value = kept ? kept.text : d.draft || '';
+            if (kept) {         // the unsaved text has a base of its own: what the project's text was when it was typed
+                const own = !d.age ? undefined : kept.from || ((kept.stale || !d.draft) && d.age.changed && kept.at < d.age.changed * 1000 ? 'maybe' : d.age.base);
+                state.scene.base = kept.stale ? d.age?.base : own;
+                state.scene.otherBase = kept.stale ? own : d.age?.base;
+                state.scene.otherSaved = !kept.stale;
+            }
+            keptNote_('scene', kept);
+            drawAge();
             sc.title.textContent = `${title} \u2014 Dialogue/${d.file}` + (d.draft ? ' (draft saved)' : ' (no draft yet: Generate, or start from the project\u2019s version)');
             const p = d.path;
             sc.info.replaceChildren(p ? h('div', {}, h('b', { text: p.name }), ` \u00b7 ${p.date}`, h('div', { class: 'bw-sub', text: p.description }),
                 p.notes ? h('div', { class: 'bw-sub', style: 'margin-top:4px', text: 'Design note: ' + p.notes }) : null)
                 : h('div', { class: 'bw-sub', text: 'Not a path scene (an intro or event scene).' }));
             problemList(sc.problems, d.problems, sc.editor);
-            if (!d.draft) setSceneView('original'), setSceneView('draft');
+            if (!d.draft && !kept) setSceneView('original'), setSceneView('draft');
+            if (!hosted) {
+                sc.plan.value = store(`plan.scene.${title}`) || '';
+                pickStyle();
+                keepPlan();
+                loadGuide(title);
+            }
+            loadStory(title);
+            loadKit();
             store('sc.title', title);
             fillSceneNodes();
+            const listed = state.catalog.scenes.flatMap(c => c.files).flatMap(f => f.nodes).find(n => n.title === title);
+            if (listed && d.draft && d.age && (listed.old || '') !== (['newer', 'maybe'].includes(d.age.state) ? d.age.state : '')) refreshCatalog();
         } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
     }
 
     async function saveScene() {
-        if (!state.scene.title) return;
-        const text = sceneText();
+        const s = state.scene, text = sceneText();
+        if (!s.title) return;
+        if (s.streaming) return logTo(sc.log, 'The model is still writing this scene. It is saved by itself at the end; or press Stop.');
         try {
-            const r = await call('/api/save', { kind: 'scene', title: state.scene.title, text });
-            state.scene.saved = text;
-            problemList(sc.problems, r.problems, sc.editor);
+            const r = await call('/api/save', { kind: 'scene', title: s.title, text, base: s.base });
+            sceneSaved(s, text);
+            await sceneAge(s, r.age);
+            if (state.scene === s) {
+                loadKit(true);
+                loadStory(s.title);
+                problemList(sc.problems, r.problems, sc.editor);
+            }
             logTo(sc.log, hosted ? `Saved ${shortPath(r.saved_to)} on your branch.` : `Saved ${r.saved_to}` + (r.backup ? ` (previous version kept)` : ''));
             refreshCatalog();
         } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
@@ -559,21 +1065,38 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             problemList(sc.problems, r.problems, sc.editor);
         } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
     }
-    async function applyScene(force = false) {
-        if (!state.scene.title) return;
-        const text = sceneText();
+    async function applyScene() {
+        const s = state.scene, text = sceneText(), old = sceneOld();
+        if (!s.title) return;
         if (!text.trim()) return logTo(sc.log, 'Nothing to publish: the draft is empty.');
-        if (!force && !confirm(hosted ? `Save ${state.scene.title} into Dialogue/${state.scene.file} on your branch?`
-            : `Publish: replace ${state.scene.title} in Dialogue/${state.scene.file} with this draft? The current file is backed up to WriterDrafts/.history first.`)) return;
+        let newerOk = '';
+        if (old) {
+            if (!confirm(`Careful: the project\u2019s version of ${s.title} ${old === 'maybe' ? 'may be' : 'is'} newer than this draft.\n\nPublishing puts the draft\u2019s older text in its place.${hosted ? '' : ' The current file is backed up to WriterDrafts/.history first.'}\n\nPublish the older draft anyway?`)) return;
+            newerOk = s.age.now;
+        } else if (!confirm(hosted ? `Save ${s.title} into Dialogue/${s.file} on your branch?`
+            : `Publish: replace ${s.title} in Dialogue/${s.file} with this draft? The current file is backed up to WriterDrafts/.history first.`)) return;
+        await publishScene(s, text, s.base || '', newerOk);
+    }
+    // Scene s can be left while Unity imports it: only what belongs to s is changed then.
+    async function publishScene(s, text, base, newerOk, force = false) {
         try {
-            const r = await call('/api/apply-scene', { title: state.scene.title, text, force });
-            problemList(sc.problems, r.problems, sc.editor);
-            if (!r.applied) {
+            const r = await call('/api/apply-scene', { title: s.title, text, force, base, newer_ok: newerOk });
+            if (state.scene === s) problemList(sc.problems, r.problems, sc.editor);
+            if (!r.applied && r.newer) {         // the project's version changed since this page read it
+                if (s.age) s.age.now = r.now;
+                setOriginal(s, r.original);
+                if (state.scene === s) drawAge();
+                refreshCatalog();
                 logTo(sc.log, r.message);
-                if (confirm(r.message + '\n\nPublish anyway?')) return applyScene(true);
+                if (confirm(r.message + '\n\nPublish the older draft anyway?')) return publishScene(s, text, base, r.now, force);
                 return;
             }
-            state.scene.saved = text;
+            if (!r.applied) {
+                logTo(sc.log, r.message);
+                if (confirm(`${s.title}: ${r.message}\n\nPublish anyway?`)) return publishScene(s, text, base, newerOk, true);
+                return;
+            }
+            sceneSaved(s, text);
             if (hosted) logTo(sc.log, `Saved into ${String(r.file).replace(/^.*?Assets[\\/]/, 'Assets/').replace(/\\/g, '/')} on your branch.`);
             else logTo(sc.log, `Published to ${r.file}` + (r.backup ? `\nBackup: ${r.backup}` : ''));
             if (hosted) { /* no Unity here */ } else if (r.unity) {
@@ -584,27 +1107,366 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
                     ? 'Unity imports it when you switch to it (the bridge that reports back starts after Unity has picked it up once).'
                     : 'Unity imports it when it next opens.');
             }
-            const d = await call(`/api/node?title=${encodeURIComponent(state.scene.title)}`);
-            state.scene.original = d.original;
+            const d = await call(`/api/node?title=${encodeURIComponent(s.title)}`);
+            setOriginal(s, d.original);
+            if (d.age) { s.age = d.age; s.base = d.age.base; }
+            if (state.scene === s) {
+                drawAge();
+                loadKit(true);
+                loadStory(s.title);
+            } else if (state.scene.title === s.title && !sceneDirty()) openScene(s.title, { force: true });       // left and opened again
             refreshCatalog();
         } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
     }
 
-    async function generateScene() {
+    function keepPlan() {
+        const s = state.scene;
+        if (s.title) store(`plan.scene.${s.title}`, sc.plan.value.trim() ? sc.plan.value : null);
+        sc.planClear.style.display = sc.plan.value.trim() ? '' : 'none';
+        sc.planUsed.style.display = s.usedPlan && s.usedPlan.trim() !== sc.plan.value.trim() ? '' : 'none';
+        planStyle();
+    }
+    // A plan for a scene that was left meanwhile (or after a reload): into its box, unless its plan was changed since.
+    function planArrived(title, plan, kept) {
+        const mine = state.scene.title === title;
+        if (store(`plan.scene.${title}`) !== kept || (mine && sc.plan.value.trim() !== (kept || '').trim())) {
+            logTo(sc.log, `You changed the plan of ${title} meanwhile, so yours stays. The model's:\n${plan}`);
+            return false;
+        }
+        store(`plan.scene.${title}`, plan);
+        if (mine) { sc.plan.value = plan; keepPlan(); }
+        return true;
+    }
+    async function planScene() {
+        const s = state.scene;
+        if (!s.title) return logTo(sc.log, 'Pick a scene first.');
+        if (sc.plan.value.trim() && !confirm('Replace the plan in the box with a new one?')) return;
+        const before = sc.plan.value, kept = store(`plan.scene.${s.title}`), here = () => state.scene === s;
+        let done = false;
+        setRunning(true);
+        sc.log.textContent = '';
+        sc.plan.value = '';
+        try {
+            await stream('/api/generate', { kind: 'scene', plan_only: true, title: s.title, brief: sc.brief.value, lines: sc.lines.value, style: sc.style.value, temperature: parseFloat(sc.temp.value), think: sc.think.checked, allow_new: sc.allowNew.checked }, e => {
+                if (e.type === 'token' && here()) { sc.plan.value += e.text; sc.plan.scrollTop = sc.plan.scrollHeight; }
+                else if (e.type === 'status') logTo(sc.log, e.message);
+                else if (e.type === 'error') logTo(sc.log, 'Error: ' + e.message);
+                else if (e.type === 'cancelled') logTo(sc.log, 'Stopped.');
+                else if (e.type === 'done') {
+                    done = true;
+                    for (const f of e.fixes || []) logTo(sc.log, f);
+                    if (here()) { sc.plan.value = e.plan; keepPlan(); } else if (!planArrived(s.title, e.plan, kept)) return;
+                    logTo(sc.log, `Plan for ${s.title} written. Change what you like, then Generate.`);
+                }
+            });
+        } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
+        if (!done && here()) { sc.plan.value = before; keepPlan(); }
+        setRunning(false);
+    }
+
+    let guideTurn = 0;
+    async function loadGuide(title) {
+        const turn = ++guideTurn;
+        try {
+            const g = await call(`/api/guide?title=${encodeURIComponent(title)}`);
+            if (turn === guideTurn && state.scene.title === title) drawGuide(g);
+        } catch { if (turn === guideTurn) sc.guide.style.display = 'none'; }        // an older helper
+    }
+    function drawGuide(g) {
+        const again = () => loadGuide(g.title);
+        const person = p => h('button', { class: 'bw-chip bw-voice' + (p.voice ? ' has' : ''), title: p.voice ? `${p.role || 'No post noted for this date'}\n\nClick to read or change how ${p.name} talks` : `No voice sheet yet: click to write one, or let the model draft it`,
+            onclick: () => editGuide(`voices/${p.asset}.txt`, `How ${p.name} talks`, { asset: p.asset, name: p.name, title: g.title, after: again }) }, h('span', { class: 't', text: p.name }), p.voice ? null : h('span', { class: 'bw-novoice', text: 'no voice yet' }));
+        const other = h('select', { onchange: () => { const p = g.others.find(x => x.asset === other.value); other.value = ''; if (p) person(p).click(); } },
+            h('option', { value: '', text: 'Someone else\u2026' }), ...g.others.map(p => h('option', { value: p.asset, text: p.name + (p.voice ? '' : ' (no voice yet)') })));
+        const date = h('input', { type: 'month', min: '1961-01', max: '1972-12', value: g.date, title: g.path ? 'The month the model is told the scene is set in' : 'This scene doesn\u2019t belong to a path, so it is taken as January 1961', disabled: !g.path });
+        date.addEventListener('change', () => setGuideDate(g.title, date.value));
+        const notes = (file, label) => h('button', { class: 'bw-btn small', onclick: () => editGuide(file, label, { after: again }) }, label);
+        sc.guide.style.display = '';
+        sc.guide.replaceChildren(...[
+            h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: 'People and world' }), h('span', { class: 'bw-sub', text: 'Set in' }), date),
+            g.path && g.tree_date !== g.date ? h('div', { class: 'bw-sub' }, `The path tree says ${g.tree_date}. ` + (g.set_by_you ? 'This date comes from the dates list. ' : 'Its leader or the paths before it come later. '),
+                g.set_by_you ? h('button', { class: 'bw-btn small', onclick: () => setGuideDate(g.title, '') }, 'Take it out') : null) : null,
+            h('div', { class: 'bw-chips' }, ...g.cast.map(person)), g.others.length ? other : null,
+            h('div', { class: 'bw-row', style: 'flex-wrap:wrap' }, notes(`countries/${g.iso}.txt`, `${g.country}`), notes('world.txt', 'The world'), notes('not_here.txt', 'Not true here'), notes('dates.txt', 'Dates'))].filter(Boolean));
+    }
+    async function setGuideDate(title, date) {
+        try {
+            const g = await call('/api/guide/date', { title, date });
+            if (state.scene.title === title) drawGuide(g);
+        } catch (e) { logTo(sc.log, 'Error: ' + e.message); loadGuide(title); }
+    }
+    const GUIDE_HELP = {
+        'voices/': 'Goes to the model whenever this character is in a scene. One line per field. ROLE says who they are between two dates; LINES are samples of the manner, which the model is told not to reuse.',
+        'countries/': 'What is true in this country, by date. A line starting with @ says which months the text below it is for: @ always, @ 1961-01..1964-06, @ 1964-07.. (to the end).',
+        'world.txt': 'What is true everywhere, by date. A line starting with @ says which months the text below it is for: @ always, @ 1961-01..1964-06, @ 1964-07.. (to the end).',
+        'not_here.txt': 'Real history that didn\u2019t happen in this game. The model is told, and the checker flags the words on the left in any scene. words / other form | what is true here | dates (optional) | countries (optional)',
+        'dates.txt': 'When a leader\u2019s scenes can really happen, where the path tree only says January 1961. leader DE_Bormann = 1965-06, or path DE_Bormann_Struggle = 1964-07',
+    };
+    async function editGuide(file, title, { asset, name, title: scene, after } = {}) {
+        let text;
+        try { text = (await call(`/api/guide/file?file=${encodeURIComponent(file)}`)).text; } catch (e) { return logTo(sc.log, 'Error: ' + e.message); }
+        const fresh = text === null || text === undefined;
+        const ta = h('textarea', { class: 'bw-guideedit', spellcheck: 'true' });
+        let saved = fresh ? '' : text;
+        ta.value = fresh ? (asset ? `${name}\nROLE 1961-01..: \nTALKS: \nPRESSED: \nPEOPLE: \nHEAT: \nRETURNS TO: \nPUBLIC: \nINSIDE: \nNEVER: \nLINES:\n- \n` : '@ always\n') : text;
+        const start = ta.value;
+        const said = h('div', { class: 'bw-sub' });
+        let busy = false;
+        const close = () => {
+            if (busy) return;
+            if (ta.value !== saved && ta.value !== start && !confirm('Close without saving your changes?')) return;
+            document.removeEventListener('keydown', esc);
+            m.remove();
+        };
+        const esc = e => { if (e.key === 'Escape') close(); };
+        const save = h('button', { class: 'bw-btn primary', onclick: async () => {
+            const sent = ta.value;
+            try {
+                const r = await call('/api/guide/save', { file, text: sent });
+                saved = sent;
+                said.textContent = r.problems.length ? 'Saved. Not understood: ' + r.problems.join('; ') + '.' : 'Saved. The next scene uses it.';
+                after?.();
+            } catch (e) { said.textContent = 'Error: ' + e.message; }
+        } }, 'Save');
+        const draft = !asset ? null : h('button', { class: 'bw-btn', disabled: state.running, title: 'The local model writes a first version from what the game says about them. Nothing is saved until you press Save.', onclick: async () => {
+            if (ta.value !== start && ta.value.trim() && !confirm('Replace the text in the box with the model\u2019s version? What is saved stays until you press Save.')) return;
+            const before = ta.value;
+            let done = false;
+            busy = true; ta.readOnly = true; draft.disabled = save.disabled = true;
+            setRunning(true);
+            said.textContent = 'The model is writing\u2026';
+            try {
+                await stream('/api/generate', { kind: 'voice', asset, title: scene }, e => {
+                    if (e.type === 'text') ta.value = e.text;
+                    else if (e.type === 'token') { ta.value += e.text; ta.scrollTop = ta.scrollHeight; }
+                    else if (e.type === 'error') said.textContent = 'Error: ' + e.message;
+                    else if (e.type === 'cancelled') said.textContent = 'Stopped.';
+                    else if (e.type === 'done') { done = true; ta.value = e.text; said.textContent = 'A first version, not saved yet. Read it, change it, Save.' + (e.fixes?.length ? ' Not understood: ' + e.fixes.join('; ') + '.' : ''); }
+                });
+            } catch (e) { said.textContent = 'Error: ' + e.message; }
+            if (!done) ta.value = before;
+            busy = false; ta.readOnly = false; draft.disabled = save.disabled = false;
+            setRunning(false);
+        } }, fresh ? 'Draft it with the model' : 'New version from the model');
+        const help = Object.entries(GUIDE_HELP).find(([k]) => file.startsWith(k));
+        const m = h('div', { class: 'bw-modal', onclick: e => { if (e.target === m) close(); } },
+            h('div', {}, h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: title }), draft, save, h('button', { class: 'bw-btn', onclick: close }, 'Close')),
+                h('div', { class: 'bw-sub', text: help ? help[1] : '' }), ta, said, h('div', { class: 'bw-sub' }, 'File: ', h('code', { text: `guide/${file}` }))));
+        document.addEventListener('keydown', esc);
+        document.body.append(m);
+        ta.focus();
+        ta.setSelectionRange(0, 0);
+        ta.scrollTop = 0;
+    }
+
+    async function generateScene(job = null) {
         if (!state.scene.title) return logTo(sc.log, 'Pick a scene first.');
         if (sceneDirty() && !confirm('Generating replaces the unsaved draft in the editor. Continue?')) return;
+        const s = state.scene, began = Date.now();
+        let wrote = false;
         setSceneView('draft');
+        const before = sc.editor.value;
+        s.streaming = true;                   // the editor's text isn't the user's until this ends
         sc.editor.value = '';
         sc.log.textContent = '';
         const back = sc.mode === 'preview';
         if (back) setSceneMode('edit', { remember: false });       // the text as it streams in
-        await runGeneration({ kind: 'scene', title: state.scene.title, brief: sc.brief.value, lines: sc.lines.value, temperature: parseFloat(sc.temp.value), allow_new: sc.allowNew.checked, branches: sc.branches.value },
+        await runGeneration(job || { kind: 'scene', title: s.title, brief: sc.brief.value, lines: sc.lines.value, style: sc.style.value, temperature: parseFloat(sc.temp.value), think: sc.think.checked, allow_new: sc.allowNew.checked, branches: sc.branches.value, plan: sc.plan.value },
             sc.editor, sc.log, async res => {
-                state.scene.saved = res.text;
-                problemList(sc.problems, res.problems, sc.editor);
+                s.streaming = false;
+                s.usedPlan = res.plan || '';
+                if (state.scene === s) {
+                    sceneSaved(s, res.text);
+                    if (res.age) await sceneAge(s, res.age); else if (s.age) { s.base = s.age.now; drawAge(); }
+                    problemList(sc.problems, res.problems, sc.editor);
+                    keepPlan();
+                } else {                      // another scene is open by now: its text stays as it is
+                    logTo(sc.log, `${s.title} is written: its draft is saved.`);
+                    if ((keptBuf('scene', s.title)?.at || began) < began) store(`buf.scene.${s.title}`, null);          // what it replaced
+                    if (state.scene.title === s.title && !sceneDirty()) openScene(s.title, { force: true });
+                }
                 refreshCatalog();
+            }, {
+                here: () => state.scene === s,
+                started: async base => {                 // from here on the editor has text written from the project's version
+                    wrote = true;
+                    if (!s.age) return;
+                    s.base = base || s.age.now;
+                    if (s.base !== s.age.now) { const d = await call(`/api/node?title=${encodeURIComponent(s.title)}`); setOriginal(s, d.original); s.age = d.age; }
+                    if (state.scene === s) drawAge();
+                },
             });
+        if (s.streaming) {                    // stopped, or it failed: what was written so far is unsaved text
+            s.streaming = false;
+            if (state.scene === s) { if (!wrote) sc.editor.value = before; drawAge(); checkScene(); }
+        }
         if (back) setSceneMode('preview', { remember: false });
+    }
+
+    // ---- Event and Build on my draft ---------------------------------------------------------------------------------------
+    // One job of the two new kinds: its messages go to the scene's log. Returns the result, or null.
+    async function sceneJob(job, { said = m => logTo(sc.log, m), on = () => {} } = {}) {
+        let out = null;
+        setRunning(true);
+        try {
+            await stream('/api/generate', job, e => {
+                if (e.type === 'status') said(e.message);
+                else if (e.type === 'error') said('Error: ' + e.message);
+                else if (e.type === 'cancelled') said('Stopped.');
+                else if (e.type === 'done') out = e;
+                else on(e);
+            });
+        } catch (e) { said('Error: ' + e.message); }
+        setRunning(false);
+        return out;
+    }
+    // On a phone the window scrolls as one page, so a text box there is as tall as its text.
+    const narrow = () => matchMedia('(max-width: 900px)').matches;
+    function tall(ta) {
+        const fit = () => { if (!ta.isConnected) return; ta.style.height = ''; if (narrow()) ta.style.height = ta.scrollHeight + 4 + 'px'; };
+        ta.addEventListener('input', fit);
+        addEventListener('resize', fit);
+        requestAnimationFrame(fit);
+        return ta;
+    }
+    async function writeDrafts() {
+        const s = state.scene;
+        if (!s.title) return logTo(sc.log, 'Pick a scene first.');
+        let round = 0;
+        const said = h('div', { class: 'bw-sub' }), cols = h('div', { class: 'bw-drafts' });
+        const stop = h('button', { class: 'bw-btn', onclick: () => call('/api/cancel', {}).catch(() => {}) }, 'Stop');
+        const more = h('button', { class: 'bw-btn', title: 'Three new ones, learned from other events (these go away)', onclick: () => go() }, 'Three more');
+        const close = () => { if (state.running) call('/api/cancel', {}).catch(() => {}); m.remove(); };
+        const m = h('div', { class: 'bw-modal' }, h('div', { class: 'bw-wide' }, h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: `${s.title}: pick a draft` }), more, stop, h('button', { class: 'bw-btn', onclick: close }, 'Close')),
+            h('div', { class: 'bw-sub', text: 'Pick the one you like best. You can change its text here before you use it; it becomes text boxes and spoken lines when you do, and every word stays. A weak one is quicker to write again than to repair.' }), said, cols));
+        const warns = [];
+        const warn = (el, issues) => { el.textContent = issues.length ? 'Look at: ' + issues.join('; ') : ''; el.style.display = issues.length ? '' : 'none'; };
+        const show = d => {
+            const ta = h('textarea', { spellcheck: 'true' }), w = h('div', { class: 'bw-sub bw-warn' });
+            ta.value = d.prose;
+            warns.push(w); warn(w, d.issues);
+            cols.append(h('div', { class: 'bw-draft' }, h('div', { class: 'bw-sub', title: 'It learned from: ' + (d.from || []).join(', ') }, `${d.label}, ${d.words} words`), w, tall(ta),
+                h('button', { class: 'bw-btn primary', onclick: async () => {
+                    if (state.running) return;
+                    if (state.scene !== s) { said.textContent = `Open ${s.title} again first.`; return; }
+                    m.remove();
+                    await generateScene({ kind: 'scene_event', op: 'finish', title: s.title, prose: ta.value, brief: sc.brief.value });
+                } }, 'Use this one')));
+        };
+        const go = async () => {
+            cols.replaceChildren(); warns.length = 0;
+            more.disabled = true; stop.disabled = false;
+            await sceneJob({ kind: 'scene_event', op: 'drafts', title: s.title, brief: sc.brief.value, temperature: parseFloat(sc.temp.value), round }, { said: x => { said.textContent = x; }, on: e => { if (e.type === 'draft') show(e.draft); else if (e.type === 'draft_issues' && warns[e.n]) warn(warns[e.n], e.issues); } });
+            round += 1;
+            more.disabled = false; stop.disabled = true;
+            if (/^Writing/.test(said.textContent)) said.textContent = '';
+        };
+        document.body.append(m);
+        go();
+    }
+
+    // ---- Build on my draft (scene_build.py) -------------------------------------------------------------------------------
+    const wordCount = s => (String(s).match(/[\p{L}\p{N}_'\u2019-]+/gu) || []).length;
+    const TAG_HELP = { KEEP: 'stays word for word', TRIM: 'the shorter version is used', MOVE: 'told another way: a thought, or narration in place of speech', CUT: 'left out' };
+    async function openBuild() {
+        const s = state.scene;
+        if (!s.title) return logTo(sc.log, 'Pick a scene first.');
+        const text = sceneText().trim() ? sceneText() : s.original;
+        if (proseLines(text) < 4) return logTo(sc.log, 'There is no draft to build on yet. Write the scene in the editor first, or pick another writing style to have one written.');
+        const said = h('div', { class: 'bw-sub' }), body = h('div', { class: 'bw-build' }), foot = h('div', { class: 'bw-row', style: 'flex-wrap:wrap' });
+        const stop = h('button', { class: 'bw-btn', disabled: true, onclick: () => call('/api/cancel', {}).catch(() => {}) }, 'Stop');
+        const close = () => { if (state.running) call('/api/cancel', {}).catch(() => {}); m.remove(); };
+        const m = h('div', { class: 'bw-modal' }, h('div', { class: 'bw-wide' }, h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: `Build on my draft: ${s.title}` }), stop, h('button', { class: 'bw-btn', title: 'Your tags stay until you change the scene\u2019s text', onclick: close }, 'Close')), said, body, foot));
+        const job = async j => { stop.disabled = false; const r = await sceneJob(j, { said: x => { said.textContent = x; } }); stop.disabled = true; return r; };
+        document.body.append(m);
+        const mark = async () => {
+            body.replaceChildren(); foot.replaceChildren();
+            const r = await job({ kind: 'scene_build', op: 'mark', title: s.title, text });
+            if (!r) return foot.append(h('button', { class: 'bw-btn primary', onclick: mark }, 'Try again'));
+            s.build = { from: text, units: r.units, marks: r.marks, card: r.card, add: '', open: new Set(r.open), options: r.options, limit: r.limit, words: r.words };
+            tags();
+        };
+        const tags = () => {
+            const b = s.build, count = h('span', { class: 'grow' });
+            const sum = () => {
+                let n = 0, said = 0;                             // the names of the speakers count too, as in the checker
+                const named = new Set();
+                for (const u of b.units) {
+                    const k = b.marks[u.n];
+                    if (u.option || k.tag === 'CUT') continue;
+                    const w = wordCount(k.tag === 'KEEP' ? u.text : k.new || u.text), talks = u.speaker && k.tag !== 'MOVE';
+                    n += w;
+                    if (talks) { said += w; if (!named.has(u.line)) { named.add(u.line); n += wordCount(u.speaker); } }
+                }
+                count.textContent = `Before the choice: ${b.words} words now, ${n} with these tags (at most ${b.limit}).` + (n > b.limit ? ` Still ${n - b.limit} too many.` : '') + (n && said / n > 0.4 ? ` ${Math.round(100 * said / n)}% of it is speech (better under 40%): trim or cut a spoken line.` : '');
+                count.className = 'grow ' + (n > b.limit ? 'bw-warn' : 'bw-sub');
+            };
+            let at = null;
+            const rows = b.units.flatMap(u => {
+                const k = b.marks[u.n], next = h('textarea', { rows: 1, spellcheck: 'true', title: 'The version that is used' });
+                next.value = k.new || u.text;
+                const why = h('div', { class: 'bw-sub', text: k.why });
+                const row = h('div', {});
+                const sel = h('select', { onchange: () => { k.tag = sel.value; if (['TRIM', 'MOVE'].includes(k.tag)) k.new = next.value; draw(); sum(); } }, Object.entries(TAG_HELP).map(([v, tip]) => h('option', { value: v, title: tip, text: v[0] + v.slice(1).toLowerCase() })));
+                const fit = () => { next.style.height = 'auto'; next.style.height = next.scrollHeight + 2 + 'px'; };
+                next.addEventListener('input', () => { k.new = next.value; fit(); sum(); });
+                const draw = () => { sel.value = k.tag; row.className = 'bw-unit ' + k.tag.toLowerCase(); next.style.display = ['TRIM', 'MOVE'].includes(k.tag) ? '' : 'none'; if (next.style.display === '') requestAnimationFrame(fit); };
+                row.append(sel, h('div', {}, u.speaker ? h('span', { class: 'who', text: u.speaker + ': ' }) : null, h('span', { class: 'was', text: u.text }), next, why));
+                draw();
+                const head = u.option !== at ? h('div', { class: 'bw-label', style: 'margin-top:8px', text: u.option ? `After \u201c${b.options[u.option - 1]}\u201d` : 'Before the choice' }) : null;
+                at = u.option;
+                return head ? [head, row] : [row];
+            });
+            const add = h('textarea', { rows: 4, spellcheck: 'true', placeholder: 'Nothing, unless you say so. One thing a line, for example: Kasche asks for soldiers before he promises anything.' });
+            add.value = b.add;
+            add.addEventListener('input', () => { b.add = add.value; });
+            const opts = b.options.flatMap((o, i) => {
+                const name = h('input', { type: 'text', spellcheck: 'true', value: b.card[`OPTION ${i + 1}`] || o }), k = `OUTCOME ${i + 1}`;
+                name.addEventListener('input', () => { b.card[`OPTION ${i + 1}`] = name.value; });
+                if (b.units.some(u => u.option === i + 1)) return [name];
+                const after = h('textarea', { rows: 2, spellcheck: 'true', placeholder: 'What happens then, in a few words, if you want to say. Empty: the model works it out.' });
+                const on = h('input', { type: 'checkbox', onchange: () => { on.checked ? b.open.add(k) : b.open.delete(k); } });
+                on.checked = b.open.has(k); after.value = b.card[k] || '';
+                after.addEventListener('input', () => { b.card[k] = after.value; });
+                return [name, h('label', { class: 'bw-row bw-sub' }, on, 'Nothing follows this one yet: write it'), after];
+            });
+            body.replaceChildren(h('div', { class: 'bw-units' }, rows), h('div', { class: 'bw-cardcol' }, h('b', { text: 'Add something? (optional)' }), add,
+                ...(opts.length ? [h('b', { style: 'margin-top:8px', text: 'The options' }), ...opts] : [])));
+            foot.replaceChildren(count, h('button', { class: 'bw-btn', title: 'The model reads the draft once more (your changes to the tags go away)', onclick: () => { if (confirm('Tag the draft again? Your changes here are replaced.')) mark(); } }, 'Tag again'),
+                h('button', { class: 'bw-btn primary', onclick: build }, 'Build it'));
+            said.textContent = 'Nothing is changed yet. Set each sentence the way you want it, then Build it.';
+            sum();
+        };
+        const build = async () => {
+            const b = s.build;
+            foot.querySelectorAll('button').forEach(x => { x.disabled = true; });
+            const r = await job({ kind: 'scene_build', op: 'build', title: s.title, text, marks: b.marks, card: b.card, add: b.add, open: [...b.open] });
+            if (!r) return foot.querySelectorAll('button').forEach(x => { x.disabled = false; });
+            result(r);
+        };
+        const result = r => {
+            const p = r.report, added = new Set(p.added.map(a => a.text));
+            const list = (title, items, open) => items.length ? h('details', { open: open || undefined }, h('summary', { text: `${title} (${items.length})` }), h('ul', {}, items.map(x => h('li', {}, x)))) : null;
+            body.replaceChildren(h('div', { class: 'bw-units bw-result' }, r.text.split('\n').filter(l => l.trim() && !/^(title:|---|===)/.test(l)).map(l => h('div', { class: added.has(l.trim()) ? 'new' : /^\s*<</.test(l) ? 'cmd' : l.trim().startsWith('->') ? 'opt' : '', style: /^\s/.test(l) ? 'margin-left:20px' : '', text: l.trim() }))),
+                h('div', { class: 'bw-cardcol' }, h('b', { text: 'What changed' }), h('div', { class: 'bw-sub', text: `${p.words[1]} words before the choice (your draft had ${p.words[0]}). ${p.yours}% of the text is yours, ${p.speech}% of it is speech. New lines are marked in green.` }),
+                    list('Added', p.added.map(a => a.text), true), list('Options', p.options.map(o => `${o.new} (was: ${o.old})`), true), list('Please note', r.fixes, true),
+                    list('Checker', r.problems.filter(x => x.severity !== 'note' || x.message.startsWith('style')).map(x => x.message), true),
+                    list('Trimmed or moved', p.changed.map(c => `${c.new} (was: ${c.old})`)), list('Cut', p.cut.map(c => [c.text, ' ', h('span', { class: 'bw-sub', text: c.why })]))));
+            said.textContent = 'Read it, then decide. Your draft is still as it was.';
+            foot.replaceChildren(h('span', { class: 'grow' }), h('button', { class: 'bw-btn', onclick: tags }, 'Back to the sentences'), h('button', { class: 'bw-btn', title: 'New lines from the same tags', onclick: build }, 'Build again'),
+                h('button', { class: 'bw-btn primary', title: 'Puts this text in the editor. The saved draft only changes when you press Save draft.', onclick: () => {
+                    if (state.scene !== s) { said.textContent = `Open ${s.title} again first.`; return; }
+                    if ((sceneText().trim() ? sceneText() : s.original) !== text && !confirm('The scene\u2019s text changed since you started. Replace it all the same?')) return;
+                    const fresh = !sceneText().trim();
+                    setSceneView('draft');
+                    if (fresh) sceneFromProject(r.text); else sc.editor.value = r.text;
+                    sc.editor.dispatchEvent(new Event('input'));
+                    checkScene();
+                    m.remove();
+                    logTo(sc.log, `The build of ${s.title} is in the editor, not saved yet: Save draft keeps it.`);
+                } }, 'Put it in the editor'));
+        };
+        if (s.build?.from === text) tags(); else mark();
     }
 
     // =============================== CONTENT (paths / events / decisions) ====================
@@ -614,6 +1476,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     ct.problems = h('div', { class: 'bw-problems' });
     ct.log = h('div', { class: 'bw-log' });
     ct.include = h('input', { type: 'checkbox', onchange: () => setExportFlag() });
+    ct.kept = h('div', { class: 'bw-kept', style: 'display:none' });
     // Form view (Dec 2026): the draft's paths and events as forms; Text is the draft as one block of text, as before.
     ct.view = store('ct.view') === 'text' ? 'text' : 'form';
     ct.viewBtns = { form: h('button', { onclick: () => setView('form'), title: 'Edit titles, texts and settings in forms' }, 'Form'),
@@ -636,7 +1499,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('button', { class: 'bw-btn', onclick: () => removeDraft() }, 'Remove'),
             hosted ? null : h('button', { class: 'bw-btn', onclick: () => call('/api/open-folder', { which: 'content' }) }, 'Folder'),
             ct.unsaved),
-        ct.editor, ct.formBox, ct.problems, ct.log);
+        ct.kept, ct.editor, ct.formBox, ct.problems, ct.log);
 
     function draftsFor(kind) { return state.drafts; }
     function fillDraftSelect(keep) {
@@ -654,50 +1517,139 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             if (state.tab === 'export') fillExport();
         } catch (e) { logTo(ct.log, 'Error: ' + e.message); }
     }
-    function contentDirty() { return ct.editor.value !== state.content.saved; }
+    // While the model writes paths, events or new wording, the editor's text is that job's (state.content.streaming), not a
+    // draft's: nothing saves or keeps it until the job ends, and another draft can be opened meanwhile.
+    function contentDirty() { return !state.content.streaming && ct.editor.value !== state.content.saved; }
+    function stillWriting() {
+        if (!state.content.streaming) return false;
+        logTo(ct.log, 'The model is still writing this. Wait until it is done, or press Stop.');
+        return true;
+    }
+    // The job's own content; name: the draft whose wording is being rewritten (a new draft has none until it is saved).
+    function startWriting(name = null) {
+        const c = { name, saved: '', streaming: true, was: state.content, text: ct.editor.value, back: ct.view === 'form' };
+        state.content = c;
+        ct.cur = null;
+        ct.problems.replaceChildren();
+        ct.draftSel.value = name || '';
+        keptNote_('content', null);
+        ct.unsaved.textContent = '';
+        ct.editor.readOnly = true;                              // until markUnsaved, at the end or when another draft is opened
+        if (c.back) setView('text', { remember: false });       // the text as it streams in
+        return c;
+    }
+    // It ended without a result. Text of a new draft stays, as unsaved text; otherwise the draft from before comes back.
+    function stopWriting(c, wrote) {
+        c.streaming = false;
+        if (state.content !== c) return;
+        if (wrote && !c.name) { c.apart = !!keptBuf('content', '(new)'); return; }       // apart: the browser already keeps another new draft's text
+        state.content = c.was;
+        ct.editor.value = c.text;
+        ct.draftSel.value = c.was.name || '';
+        noteAgain();
+    }
+    // The note about unsaved text from an earlier day, hidden while the model wrote.
+    function noteAgain() {
+        if (KEEP.content.offered) keptNote_('content', keptText('content', state.content.name || '(new)', state.content.saved));
+    }
+    // Another draft was opened meanwhile: back to the form view that the streaming text had replaced.
+    function leaveWriting(c) {
+        if (!c.streaming || !c.back) return;
+        c.back = false;
+        if (ct.view !== 'form') setView('form', { remember: false });
+    }
+    // A job's draft is saved (res: the helper's result). It opens here, unless another draft was opened meanwhile.
+    async function contentWritten(c, res) {
+        c.streaming = false;
+        const mine = state.content === c;
+        if (!mine) logTo(ct.log, `${res.draft} is written and saved. Pick it in the list of drafts to see it.`);
+        if (mine || (state.content.name === res.draft && !contentDirty())) {
+            state.content = { name: res.draft, saved: res.text };
+            ct.editor.value = res.text;
+            ct.include.checked = !res.text.includes('// export: no');
+            ct.lastProblems = res.problems || [];
+            problemList(ct.problems, res.problems, ct.editor);
+            store('ct.draft', res.draft);
+            noteAgain();
+            if (!mine) { ct.cur = null; refreshForm(); }
+        } else if (state.content.name === res.draft) logTo(ct.log, `${res.draft} is open with changes of yours that aren't saved: saving them replaces the new wording.`);
+        await refreshDrafts();
+        refreshTree();
+    }
+    let openingDraft = 0;               // which click on a draft is the last one: a slow answer to an earlier one is dropped
     async function openDraft(name, { force = false, keepForm = false, select = null } = {}) {
-        if (!force && contentDirty() && !confirm('The open draft has unsaved changes. Discard them?')) {
+        if (!force && contentDirty() && !keepNow('content') && !confirm('The open draft has unsaved changes. Discard them?')) {
             ct.draftSel.value = state.content.name || '';
             return;
         }
+        const turn = ++openingDraft;
         if (!name) {
+            const left = state.content;
             state.content = { name: null, saved: '' }; ct.editor.value = ''; ct.problems.replaceChildren(); ct.include.checked = true;
-            ct.cur = null; ct.lastProblems = []; markUnsaved(); await refreshForm();
+            ct.cur = null; ct.lastProblems = []; keptNew(); markUnsaved(); leaveWriting(left); await refreshForm();
             return;
         }
         try {
             const d = await call(`/api/draft?name=${encodeURIComponent(name)}`);
+            if (turn !== openingDraft) return;          // another draft, or New, was clicked meanwhile
+            if (!force && contentDirty()) keepNow('content');       // typed while it loaded
+            const left = state.content;
             state.content = { name: d.name, saved: d.text };
-            ct.editor.value = d.text;
+            const kept = keptText('content', d.name, d.text);
+            ct.editor.value = kept ? kept.text : d.text;
+            keptNote_('content', kept);
             ct.draftSel.value = d.name;
             ct.include.checked = !d.text.includes('// export: no');
             ct.lastProblems = d.problems || [];
             problemList(ct.problems, d.problems, ct.editor);
             store('ct.draft', d.name);
             markUnsaved();
-            if (!keepForm) { ct.cur = null; await refreshForm(select); }
+            if (!keepForm) ct.cur = null;
+            leaveWriting(left);
+            if (!keepForm) await refreshForm(select);
         } catch (e) { logTo(ct.log, 'Error: ' + e.message); }
     }
     function newDraft() {
         if (contentDirty() && !confirm('The open draft has unsaved changes. Discard them?')) return;
+        openingDraft++;
+        const left = state.content;
         state.content = { name: null, saved: '' };
         ct.editor.value = '';
         ct.draftSel.value = '';
         ct.problems.replaceChildren();
         ct.cur = null; ct.lastProblems = [];
+        if (left.name || left.streaming || left.apart) keptNew();        // text of a new draft from before comes back
         markUnsaved();
+        leaveWriting(left);
         refreshForm();
     }
     async function saveDraft() {
-        let name = state.content.name;
+        if (stillWriting()) return;
+        const c = state.content;
+        let name = c.name;
         if (!name) {
-            name = prompt('Name for the new draft (saved in WriterDrafts/Content):', 'My draft');
+            const taken = n => state.drafts.some(d => d.name.toLowerCase() === n.trim().replace(/\.txt$/i, '').toLowerCase() + '.txt');
+            let free = 'My draft';
+            for (let k = 2; taken(free); k++) free = `My draft ${k}`;
+            name = prompt('Name for the new draft (saved in WriterDrafts/Content):', free);
             if (!name) return;
+            if (taken(name) && !confirm(`There is already a draft called ${name.trim()}. Replace it with this text?`)) return;
         }
         try {
             const text = ct.editor.value;
             const r = await call('/api/save', { kind: 'content', name, text });
+            if (state.content !== c) {            // another draft was opened meanwhile: only this one's record changes
+                for (const id of [r.name, c.name || (c.apart ? '' : '(new)')]) if (id && keptBuf('content', id)?.text === text) store(`buf.content.${id}`, null);
+                c.name = r.name; c.saved = text;
+                logTo(ct.log, `Saved ${r.name}.`);
+                await refreshDrafts();
+                refreshTree();
+                return;
+            }
+            unkeep('content', c.name || (c.apart ? '' : '(new)'));
             state.content = { name: r.name, saved: text };
+            unkeep('content', r.name);
+            keptNote_('content', null);
             ct.lastProblems = r.problems || [];
             problemList(ct.problems, r.problems, ct.editor);
             showBlockProblems();
@@ -708,6 +1660,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         } catch (e) { logTo(ct.log, 'Error: ' + e.message); }
     }
     async function checkDraft() {
+        if (state.content.streaming) return;
         try {
             const text = ct.editor.value;
             const r = await call('/api/check', { kind: 'content', name: state.content.name, text });
@@ -718,22 +1671,26 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         } catch (e) { logTo(ct.log, 'Error: ' + e.message); }
     }
     async function renameDraft() {
-        if (!state.content.name) return;
+        if (!state.content.name || stillWriting()) return;
         const nn = prompt('New name:', state.content.name.replace(/\.txt$/, ''));
         if (!nn) return;
+        const c = state.content;
         try {
-            const r = await call('/api/draft/rename', { old: state.content.name, new: nn });
-            state.content.name = r.name;
-            await refreshDrafts(r.name);
+            const r = await call('/api/draft/rename', { old: c.name, new: nn });
+            c.name = r.name;
+            await refreshDrafts();
         } catch (e) { logTo(ct.log, 'Error: ' + e.message); }
     }
     async function removeDraft() {
-        if (!state.content.name) return;
+        if (!state.content.name || stillWriting()) return;
         if (!confirm(hosted ? `Remove ${state.content.name} from the drafts on your branch? (GitHub keeps every earlier version in the branch\u2019s history.)`
             : `Move ${state.content.name} out of the drafts (into WriterDrafts/.history)? It won't be exported any more.`)) return;
+        const c = state.content;
         try {
-            const r = await call('/api/draft/delete', { name: state.content.name });
-            logTo(ct.log, hosted ? `Removed ${state.content.name || 'the draft'} from your branch.` : `Moved to ${r.moved_to}`);
+            const r = await call('/api/draft/delete', { name: c.name });
+            logTo(ct.log, hosted ? `Removed ${c.name || 'the draft'} from your branch.` : `Moved to ${r.moved_to}`);
+            if (state.content !== c) { store(`buf.content.${c.name}`, null); await refreshDrafts(); refreshTree(); return; }
+            unkeep('content', c.name);
             state.content = { name: null, saved: '' };
             ct.editor.value = '';
             ct.cur = null;
@@ -745,31 +1702,26 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     }
     async function setExportFlag() {
         if (!state.content.name) return;
+        if (stillWriting()) { ct.include.checked = !ct.include.checked; return; }
         if (contentDirty()) await saveDraft();
         try {
-            await call('/api/draft/export-flag', { name: state.content.name, export: ct.include.checked });
-            await openDraft(state.content.name, { force: true });
+            const c = state.content;
+            await call('/api/draft/export-flag', { name: c.name, export: ct.include.checked });
+            if (state.content === c) await openDraft(c.name, { force: true });
             await refreshDrafts();
         } catch (e) { logTo(ct.log, 'Error: ' + e.message); }
     }
 
     async function generateContent(job) {
         if (contentDirty() && !confirm('The open draft has unsaved changes. Generating opens a new draft. Discard the changes?')) return;
-        ct.editor.value = '';
         ct.log.textContent = '';
-        ct.problems.replaceChildren();
-        const back = ct.view === 'form';
-        if (back) setView('text', { remember: false });       // the text as it streams in
-        ct.cur = null;
-        await runGeneration(job, ct.editor, ct.log, async res => {
-            state.content = { name: res.draft, saved: res.text };
-            ct.lastProblems = res.problems || [];
-            problemList(ct.problems, res.problems, ct.editor);
-            await refreshDrafts(res.draft);
-            refreshTree();
-        });
+        const c = startWriting();
+        let wrote = false;
+        ct.editor.value = '';
+        await runGeneration(job, ct.editor, ct.log, res => contentWritten(c, res), { here: () => state.content === c, started: () => { wrote = true; } });
+        if (c.streaming) stopWriting(c, wrote);
         markUnsaved();
-        if (back) setView('form', { remember: false });
+        if (c.back) setView('form', { remember: false }); else refreshForm();
     }
 
     // Country / leader pickers
@@ -809,7 +1761,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     } }, 'Edit this tree');
     const pathsSide = h('div', { class: 'bw-col' },
         field('Country', pa.country), field('Leader', pa.leader),
-        h('div', { class: 'bw-field' }, h('div', { class: 'bw-row' }, h('div', { class: 'bw-label grow', text: 'Tree (drafts in gold; click a path to edit it)' }), pa.editTree), pa.tree),
+        h('div', { class: 'bw-field' }, h('div', { class: 'bw-row' }, h('div', { class: 'bw-label grow', text: 'Tree (drafts in gold; click a path to edit it, its dot to write its scene)' }), pa.editTree), pa.tree),
         ...(hosted ? [] : [field('Brief', pa.brief),
             h('div', { class: 'bw-row' }, h('div', { class: 'grow' }, field('How many paths', pa.count)), h('div', { style: 'width:90px' }, field('Temp.', pa.temp))),
             pa.g.row, pa.rw.row]));
@@ -850,11 +1802,14 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         grid.append(svg);
         for (const p of paths) {
             const [x, y] = pos[p.id];
-            grid.append(h('div', { class: 'bw-node' + (p.draft ? ' draft' : ''), style: `left:${x}px;top:${y}px`, title: `${p.id} (${p.x}, ${p.y}) ${p.date}${p.draft ? '\nin draft ' + p.draft : ''}`,
+            const st = p.scene_draft ? 'draft' : p.scene_state;
+            const dot = p.scene ? h('button', { class: 'bw-scdot ' + st, title: `Write its scene (${{ draft: 'a draft is saved', notes: 'still developer notes', written: 'written', empty: 'empty' }[st] || st})`, onclick: e => { e.stopPropagation(); gotoScene(p.scene); } }) : null;
+            grid.append(h('div', { class: 'bw-node' + (p.draft ? ' draft' : '') + (p.id === pa.mark ? ' mark' : ''), style: `left:${x}px;top:${y}px`, title: `${p.id} (${p.x}, ${p.y}) ${p.date}${p.draft ? '\nin draft ' + p.draft : ''}`,
                 onclick: () => p.draft ? openDraftAt(p.draft, p.id) : openItem(p.id) },
-                h('div', { text: p.name || p.id }), h('div', { class: 'd', text: `${p.x},${p.y} \u00b7 ${p.date}` })));
+                dot, h('div', { text: p.name || p.id }), h('div', { class: 'd', text: `${p.x},${p.y} \u00b7 ${p.date}` })));
         }
         pa.tree.append(grid);
+        if (pa.mark) { grid.querySelector('.mark')?.scrollIntoView({ block: 'nearest', inline: 'center' }); pa.mark = null; }
     }
     async function showItem(id) {
         try {
@@ -901,19 +1856,13 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         if (!state.content.name) return;
         if (!confirm(`Rewrite the wording of the ${n} edit(s) in ${state.content.name} with the model?\n\nOnly names, descriptions and texts are taken from its answer; everything else stays as it is. The previous version is kept in WriterDrafts/.history.`)) return;
         ct.log.textContent = '';
-        const back = ct.view === 'form';
-        if (back) setView('text', { remember: false });
         const keep = ct.cur && !ct.cur.virtual ? ct.cur.id : null;
-        ct.cur = null;
-        await runGeneration({ kind: 'rewrite', draft: state.content.name, brief: side.brief.value, temperature: parseFloat(side.temp.value) },
-            ct.editor, ct.log, async res => {
-                state.content = { name: res.draft, saved: res.text };
-                ct.lastProblems = res.problems || [];
-                problemList(ct.problems, res.problems, ct.editor);
-                await refreshDrafts(res.draft);
-            });
+        const c = startWriting(state.content.name);
+        await runGeneration({ kind: 'rewrite', draft: c.name, brief: side.brief.value, temperature: parseFloat(side.temp.value) },
+            ct.editor, ct.log, res => contentWritten(c, res), { here: () => state.content === c });
+        if (c.streaming) stopWriting(c, true);
         markUnsaved();
-        if (back) { setView('form', { remember: false }); if (keep) refreshForm(keep); }
+        if (c.back) { setView('form', { remember: false }); if (keep) refreshForm(keep); } else refreshForm();
     }
 
     // ---- Form view (Dec 2026) ------------------------------------------------------------------------------
@@ -1019,7 +1968,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         return out.join('\n');
     }
 
-    function markUnsaved() { ct.unsaved.textContent = contentDirty() ? '● unsaved changes' : ''; }
+    function markUnsaved() { ct.editor.readOnly = !!state.content.streaming; ct.unsaved.textContent = contentDirty() ? '● unsaved changes' : ''; keepSoon('content'); }
 
     function setView(v, { remember = true } = {}) {
         ct.view = v;
@@ -1124,7 +2073,8 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             return;
         }
         const b = curBlock();
-        if (!b) return;
+        if (!b || stillWriting()) return;
+        if (ct.editor.value !== ct.parsedText) { refreshForm(); return; }       // the blocks are from another text: read them again
         b.model = cur.model;
         spliceBlock(b, renderModel(cur.model));
         markUnsaved();
@@ -1198,7 +2148,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
 
     function removeBlock() {
         const b = curBlock();
-        if (!b || !confirm(`Take ${b.id} out of ${state.content.name || 'this draft'}? (Save to keep that; ${b.edit ? 'the game’s own item stays as it is' : 'nothing is exported for it'}.)`)) return;
+        if (!b || stillWriting() || !confirm(`Take ${b.id} out of ${state.content.name || 'this draft'}? (Save to keep that; ${b.edit ? 'the game’s own item stays as it is' : 'nothing is exported for it'}.)`)) return;
         const lines = ct.editor.value.split('\n');
         const start = b.line - 1, end = Math.min(b.end_line - 1, lines.length);
         lines.splice(start, end - start);
@@ -1435,8 +2385,9 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             details(`When done (${m.effects.length} effect${m.effects.length === 1 ? '' : 's'})`, m.effects.length > 0,
                 bindLines(m, 'effects', { placeholder: 'One effect per line, e.g. add stability 5\nA random outcome: 50%: It works. => set flag X' })),
             details('Design note', !!m.note, bindArea(m, 'note', { rows: 3, placeholder: 'For you and the model, not shown in the game' })),
-            m.edit ? h('div', { class: 'bw-sub', text: 'Its scene is edited in the Scenes tab.' })
-                : details('Scene (Yarn)', !!(m.scene && m.scene.trim()), bindArea(m, 'scene', { rows: 12, class: 'mono', spellcheck: 'false', placeholder: 'The scene that opens when the path is done. Empty: the export writes a developer-note scene.' })),
+            m.edit ? h('div', { class: 'bw-row' }, h('button', { class: 'bw-btn', onclick: () => gotoScene(m.id) }, 'Write its scene'),
+                h('span', { class: 'bw-sub', text: 'Opens it in the Scenes tab.' }))
+                : details('Scene (Yarn)', !!(m.scene && m.scene.trim()), ...pathSceneBox(m)),
         ];
     }
 
@@ -1480,16 +2431,47 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     // Leaders (Characters/Leaders/<ISO>) and other characters (Characters/Non-Leaders): name, country, ideology, texts,
     // portrait and flag. Save writes the asset itself (the previous file is kept in WriterDrafts/.history/project) and
     // asks an open Unity to import it; New character makes a new asset.
+    // Real person or not (WriterDrafts/real_people.json, Dec 2026): a mark after the name of someone who never existed,
+    // so they aren't looked up for photos. Shown in the Characters tab and the Images tab's portraits; set in Characters.
+    const REAL_MARKS = {
+        fictional: ['✦', 'Not a real person: made up for the game (or taken from other fiction), so there are no photos of them to look up'],
+        unsure: ['?', 'Maybe not a real person: not sure they existed'],
+    };
+    const realMark = r => {
+        const m = r && REAL_MARKS[r.is];
+        return m ? h('span', { class: 'bw-realmark ' + r.is, title: m[1] + (r.guess ? ' (Claude’s guess; correct it in the Characters tab)' : ' (marked by you)'), text: m[0] }) : null;
+    };
+    // How much someone without a portrait needs one (portrait_need.py, WriterDrafts/portrait_priority.json, Dec 2026):
+    // level.level 1 needed now (the game shows them), 2 next, 3 can wait, 4 not needed.
+    const LEVELS = [['1', 'Needed now'], ['2', 'Next'], ['3', 'Can wait'], ['4', 'Not needed']];
+    const LEVEL_FILTER = [['', 'Any'], ['1', 'Needed now'], ['12', 'Needed now and next'], ['2', 'Next'], ['3', 'Can wait'], ['4', 'Not needed']];
+    const levelBadge = l => l?.level ? h('span', { class: `bw-badge lv${l.level}`, title: l.why || '', text: l.name }) : null;
+    const levelWhy = l => l?.why ? l.why[0].toUpperCase() + l.why.slice(1) + (/[.!?]$/.test(l.why) ? '' : '.') : '';
+    // A picker for one character's level, saved at once. done(level) redraws what shows it.
+    const levelPicker = (asset, l, log, done) => {
+        const s = h('select', { class: 'bw-level', onchange: async () => {
+            try {
+                const r = await call('/api/character/portrait-level', { asset, level: +s.value });
+                logTo(log, `${asset}: portrait ${r.level.name || 'priority as suggested'} (saved).`);
+                done(r.level);
+            } catch (e) { logTo(log, 'Error: ' + e.message); }
+        } });
+        options(s, [['0', l.yours ? 'As suggested' : `As suggested: ${l.name}`], ...LEVELS], l.yours ? String(l.level) : '0');
+        return s;
+    };
     const chr = { list: [], ideologies: [], cur: null, saved: null, isNew: false, loaded: false, pictures: {} };
     const CHR_KEYS = ['name', 'country_name', 'iso', 'ideology_name', 'ideology', 'sub_ideology', 'description', 'icon', 'flag', 'hesitance', 'pulp'];
     chr.country = h('select', { onchange: () => { store('chr.country', chr.country.value); drawCharList(); } });
     chr.kind = h('select', { onchange: () => { store('chr.kind', chr.kind.value); drawCharList(); } });
     options(chr.kind, [['all', 'Leaders and others'], ['leaders', 'Leaders'], ['others', 'Other characters (not leaders)']], store('chr.kind') || 'all');
+    chr.prio = h('select', { onchange: () => { store('chr.prio', chr.prio.value); drawCharList(); } });
+    options(chr.prio, LEVEL_FILTER, store('chr.prio') || '');
+    chr.prioField = field('Portrait', chr.prio);
     chr.search = h('input', { type: 'search', placeholder: 'Name, asset or ideology…', oninput: () => drawCharList() });
     chr.count = h('div', { class: 'bw-sub' });
     chr.listEl = h('div', { class: 'bw-list', style: 'max-height:58vh' });
     const charsSide = h('div', { class: 'bw-col' },
-        field('Country', chr.country), field('Show', chr.kind), field('Search', chr.search), chr.count, chr.listEl,
+        field('Country', chr.country), field('Show', chr.kind), chr.prioField, field('Search', chr.search), chr.count, chr.listEl,
         h('div', { class: 'bw-row' }, h('button', { class: 'bw-btn primary', onclick: () => newCharacter() }, 'New character'),
             h('button', { class: 'bw-btn', title: 'Read the character assets again', onclick: () => loadCharacters(true) }, 'Reload')));
     chr.work = h('div', { class: 'bw-form' });
@@ -1503,6 +2485,9 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             const r = await call('/api/characters');
             chr.list = r.characters;
             chr.ideologies = r.ideologies;
+            const levels = chr.list.some(c => c.level?.level);      // none on the hosted page
+            chr.prioField.style.display = levels ? '' : 'none';
+            if (!levels) chr.prio.value = '';
             chr.loaded = true;
             options(chr.country, [['', 'All countries'], ...countryItems(true)], store('chr.country') || '');
             drawCharList();
@@ -1511,18 +2496,20 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     }
 
     function drawCharList() {
-        const iso = chr.country.value, kind = chr.kind.value;
+        const iso = chr.country.value, kind = chr.kind.value, prio = chr.prio.value;
         const words = chr.search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
         const hits = chr.list.filter(c => (!iso || c.iso === iso || c.folder === iso || c.iso.split('_')[0] === iso)
             && (kind === 'all' || (kind === 'leaders') === c.leader)
+            && (!prio || (c.level?.level && prio.includes(c.level.level)))
             && words.every(w => `${c.name} ${c.asset} ${c.ideology_name}`.toLowerCase().includes(w)))
-            .sort((a, b) => a.name.localeCompare(b.name));
+            .sort((a, b) => (prio ? a.level.level - b.level.level : 0) || a.name.localeCompare(b.name));
         chr.count.textContent = `${hits.length} of ${chr.list.length} characters`;
         const shown = hits.slice(0, 400);
         chr.listEl.replaceChildren(...shown.map(c => h('div', { class: 'bw-item bw-charitem' + (chr.cur?.key === c.key ? ' on' : ''), title: c.key, onclick: () => openCharacter(c.key) },
             c.icon && !c.icon.startsWith('?') ? h('img', { src: artUrl(c.icon), loading: 'lazy', alt: '' }) : h('span', { class: 'bw-noimg' }),
-            h('span', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'n1', text: c.name }),
+            h('span', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'n1' }, c.name, realMark(c.real)),
                 h('div', { class: 'nm', text: [c.asset, c.ideology_name].filter(Boolean).join(' · ') })),
+            levelBadge(c.level),
             c.pulp ? h('span', { class: 'bw-badge', title: 'Only in pulp mode', text: 'pulp' }) : null,
             c.leader ? null : h('span', { class: 'bw-badge', text: 'not a leader' }))));
         if (hits.length > shown.length) chr.listEl.append(h('div', { class: 'bw-sub', style: 'padding:8px', text: `…and ${hits.length - shown.length} more: pick a country or search.` }));
@@ -1610,15 +2597,42 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
 
         const head = h('div', { class: 'bw-formhead' },
             h('div', { class: 'bw-row' },
-                h('b', { class: 'grow', text: isNew ? 'New character' : c.name || c.asset }), state_,
+                h('b', { class: 'grow' }, isNew ? 'New character' : c.name || c.asset, isNew ? null : realMark(c.real)), state_,
                 !isNew && !hosted ? h('button', { class: 'bw-btn small', title: 'Make or change their portrait in the Images tab', onclick: () => drawPortraitFor(c) }, 'Draw a portrait…') : null,
                 !isNew ? h('button', { class: 'bw-btn small', title: 'Undo the unsaved changes', onclick: () => { chr.cur = { ...chr.saved }; renderCharForm(); } }, 'Revert') : null,
                 saveBtn),
             h('div', { class: 'bw-sub', text: isNew ? 'Create writes a new asset in Characters/Leaders/<country> (or Characters/Non-Leaders) and its .meta.'
                 : `${c.file}${c.leader ? '' : ' (not a leader)'}${c.has_paths ? ' · has a path tree' : ''}${c.breakaway ? ' · leads a breakaway state' : ''}${c.pulp ? ' · pulp mode only' : ''}` }));
 
+        // Real person or not: saved at once to WriterDrafts/real_people.json (not part of the asset, so not Save/Revert).
+        const realSel = h('select', { onchange: async () => {
+            try {
+                const r = await call('/api/character/real', { asset: c.asset, is: realSel.value });
+                c.real = r.real;
+                if (chr.saved) chr.saved.real = r.real;
+                const item = chr.list.find(x => x.asset === c.asset);
+                if (item) item.real = r.real;
+                drawCharList();
+                renderCharForm();
+                logTo(chr.log, `${c.name || c.asset}: ${realSel.selectedOptions[0].text.toLowerCase()} (saved).`);
+            } catch (e) { logTo(chr.log, 'Error: ' + e.message); }
+        } });
+        options(realSel, [['', 'Not marked'], ['real', 'Real person'], ['fictional', 'Not a real person'], ['unsure', 'Not sure']], c.real?.is || '');
+        const realField = isNew || hosted ? null : field('Real person?', h('div', { class: 'bw-row' }, realSel, realMark(c.real)),
+            (c.real?.guess ? 'Claude’s guess from the name and description; change it if it’s wrong. ' : '')
+            + 'Made-up people get ✦ by their name here and in the Images tab, so you know there are no photos to look up. Saved as soon as you pick.');
+
+        const levelField = isNew || !c.level?.level ? null : field('Portrait needed?', levelPicker(c.asset, c.level, chr.log, l => {
+            c.level = l;
+            if (chr.saved) chr.saved.level = l;
+            const item = chr.list.find(x => x.asset === c.asset);
+            if (item) item.level = l;
+            drawCharList();
+            renderCharForm();
+        }), levelWhy(c.level));
+
         chr.work.replaceChildren(head, ...newBits,
-            field('Name', inp('name', { class: 'bw-big', placeholder: 'Their full name' }, suggest)),
+            field('Name', inp('name', { class: 'bw-big', placeholder: 'Their full name' }, suggest)), realField, levelField,
             h('div', { class: 'bw-grid' },
                 field('Country', sel('iso', isoItems, suggest)),
                 field('Country’s name under them', inp('country_name', { placeholder: 'Only if they rename it' })),
@@ -2165,14 +3179,41 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     const helpWork = h('div', { class: 'bw-help', style: 'max-width:900px' },
         ...(hosted ? hostedHelp() : [h('h3', { text: 'How it fits together' }),
         h('ul', {},
-            h('li', {}, h('b', { text: 'Scenes' }), ': pick a node that is still developer notes and Generate. A node that asks several questions is written one question at a time (opening, then each transition and its options). Every existing option keeps its flags and counters, whatever the model writes; after each option, ', h('b', { text: 'What follows each option' }), ' (Full by default) writes a short scene of its own in which the others react to that choice and push back; Short is faster. To add choices, ask in the brief ("add an extreme option", "a middle way for question 2"): the new options are planned first (text, a flag of their own, counters on the scene’s scale; listed in the result notes), then written in after the existing ones with their own aftermath. A brief that plainly asks does this by itself; tick ', h('b', { text: 'Add the new options my brief asks for' }), ' when your wording is less direct. The checker compares the draft with the project\u2019s node. Edit, Save, then Publish to Unity (the file is backed up first; an open Unity imports it at once and reports Yarn errors). ', h('b', { text: 'Edit' }), ' / ', h('b', { text: 'Preview' }), ' above the scene switch between the Yarn text and the scene as it plays: portraits, who speaks, the options and what each one does (flags and counters as chips). Double-click a line in the preview to edit it; lines the checker flagged are outlined.'),
+            h('li', {}, h('b', { text: 'Scenes' }), ': pick a node that is still developer notes and Generate. A node that asks several questions is written one question at a time (opening, then each transition and its options). ', h('b', { text: 'Writing style' }), ' is either ', h('b', { text: 'Narration' }), ' (plain third person, a few text boxes, at most a line of dialogue; the option texts stay as they are) or ', h('b', { text: 'Visual novel' }), ' (mostly dialogue). Every existing option keeps its flags and counters, whatever the model writes; after each option, ', h('b', { text: 'What follows each option' }), ' (Full by default) writes what comes of that choice; in the visual novel style the others react to it and push back. Short is faster. To add choices, ask in the brief ("add an extreme option", "a middle way for question 2"): the new options are planned first (text, a flag of their own, counters on the scene’s scale; listed in the result notes), then written in after the existing ones with their own aftermath. A brief that plainly asks does this by itself; tick ', h('b', { text: 'Add the new options my brief asks for' }), ' when your wording is less direct. The checker compares the draft with the project\u2019s node. Edit, Save, then Publish to Unity (the file is backed up first; an open Unity imports it at once and reports Yarn errors). ', h('b', { text: 'Edit' }), ' / ', h('b', { text: 'Preview' }), ' above the scene switch between the Yarn text and the scene as it plays: portraits, who speaks, the options and what each one does (flags and counters as chips). Double-click a line in the preview to edit it; lines the checker flagged are outlined.'),
             h('li', {}, h('b', { text: 'Paths, Events' }), ': write a brief and Generate. The result is a draft in WriterDrafts/Content in a plain format you can edit. Check it, fix what the checker reports, Save. An event\u2019s ', h('b', { text: 'World news' }), ' (Headline: yes) shows the player a one-line headline when another country gets it.'),
+            EA ? h('li', {}, h('b', { text: 'Event audit' }), ': every event in the game, sorted by what it does and who ever gets the pop-up. Filter the list, mark events (Keep, Rewrite, Make it a headline, Cut, Not sure) with a note, and open one for editing. Marks change nothing in the game: they\u2019re your own list, in WriterDrafts/event_review.json.') : null,
             h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting leader, Yarn tag and whether the player can pick it, written straight into Resources/Countries/<ISO>.asset (backed up first). Its leaders and other characters are listed there: click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), ', to open the Character Editor in the same tab. ', h('b', { text: 'Unified Names' }), ' are the names a whole country takes once one of its parts unifies it (Russia, the US): who can unify it, the wars and flag that mean it has, and a name and flag per leader or ideology. An event unifies one with ', h('code', { text: 'unify country ISO NAMES' }), '.'),
             h('li', {}, h('b', { text: 'Export' }), ': ', h('b', { text: 'Publish to Unity' }), ' turns all ticked drafts into the project\u2019s own pipeline and runs BloodandSoil > Build Country Content (in the open editor, or in batch mode with Unity closed). ', h('b', { text: 'Export only' }), ' leaves the build to you. The build creates only assets that don\u2019t exist yet, so to rebuild one from a changed draft, delete its asset first.'),
             h('li', {}, 'New path scenes come out as developer notes; write them properly in Scenes afterwards.'),
             h('li', {}, h('b', { text: 'Images' }), ': portraits, flags and event pictures, drawn by ComfyUI (Z-Image Turbo, the Portrait - New Person workflow\u2019s model) at the game\u2019s sizes: portraits 156\u00d7210 with the background removed, flags 350 wide (3:2 = 350\u00d7233; 5:3, 19:12 and 2:1 too), events 750\u00d7240. Pick a leader or event (the list starts with the ones that need art: placeholder portraits, events without a picture, and leaders who fly the same flag as their nation), write a direction or press ', h('b', { text: 'Write prompt with AI' }), ' (the chat model describes the person, flag or moment: the image model doesn\u2019t know names), then ', h('b', { text: 'Draw' }), '. Pictures are kept in LocalAI\\ComfyUI Output\\Blood and Soil. ', h('b', { text: 'Put in the game' }), ' saves the game-size version under Assets/Resources/Art and sets the leader\u2019s portrait or flag, or the event\u2019s picture, to it (both backed up to WriterDrafts/.history first).'),
+            h('li', {}, h('b', { text: 'Use a picture the game has…' }), ' (events): points the event at a picture already in the game, another event’s or super event’s, instead of drawing one. Filter by file name or by an event that uses it. Only the event changes; the other events keep the picture, and a picture drawn for this event later is saved under its own name, so it never replaces the shared one.'),
             h('li', {}, h('b', { text: 'Portraits from reference pictures' }), ': upload (or drag in) image 1, a photo or painting of the person, and optionally image 2, an outfit, costume or style to borrow. They are drawn with Qwen-Image-Edit, as in your Portrait - From Reference workflow; the prompt is then an instruction that calls the pictures image 1 and image 2 ("The same man as in image 1, wearing the uniform from image 2. Keep his exact face."). Their portrait starts from the leader\u2019s current portrait; Game portrait\u2026 picks another leader\u2019s or character\u2019s portrait as image 1 (the person) or image 2 (an outfit or uniform to borrow), with Only leaders / Only non-leaders to narrow the list; As image 1 on a gallery picture keeps an invented face the same. On the left, Only leaders / Only non-leaders narrow the Portraits list the same way.'),
             h('li', {}, h('b', { text: 'Flags from reference pictures' }), ': image 1 is a flag to start from: Game flag\u2026 (any of the game\u2019s flags), Their flag (the one the leader flies now), an upload, or As image 1 on a gallery picture. Image 2, optional, is an emblem or flag to borrow from (Game flag\u2026 or an upload). Drawn with Qwen-Image-Edit; the Direction says only what to change ("put a golden eagle in the centre", "put the emblem from image 2 in the top left corner") and everything else in image 1 is kept.'))]),
+        YT ? h('h3', { text: 'Writing a scene by hand' }) : null,
+        YT ? h('ul', {},
+            h('li', {}, h('b', { text: 'Who is speaking' }), ': the row above the text lists everyone in the scene, marked Leader, Non-leader or not in the game, with how many lines they have. Click someone to write a line for them, put them on the stage, open their character, or use the game\u2019s own spelling of the name. The line under the text says who speaks on the cursor\u2019s line and who is on the left and on the right there.'),
+            h('li', {}, h('b', { text: 'Portraits' }), ': when someone who has a portrait speaks without being on the stage, the line under the text offers to put them there (Ctrl+. does it, or goes to the next line that needs one). They go back to the side they had; a newcomer takes a free side, or the place of whoever isn\u2019t the scene\u2019s main character. So with Nixon on the left and Kennedy on the right, an aide who speaks takes the right, and so does Kennedy when he answers. \u201cN portrait changes\u201d lists the whole scene: change a side or who a short name means, add them all at once (Ctrl+Z takes them back), or choose No portrait for a voice on the phone. Check lists them too. Each option and if is followed on its own, and people who aren\u2019t in the game or have no picture yet are left alone.'),
+            h('li', {}, h('b', { text: '+ Insert' }), ': pick a command (set_fate, add_counter, war_progress\u2026), a line, an option or a condition, fill in its variables, and it goes on a new line under the cursor. The commands come from the game\u2019s scripts. With the cursor on a command, Change\u2026 under the text opens it in the same form.'),
+            h('li', {}, h('b', { text: 'Suggestions' }), ' come up as you type a name at the start of a line, a command after ', h('code', { text: '<<' }), ', or a flag, counter, character, war\u2026 in one. Tab or Enter takes the marked one (a name only with Tab), Esc closes the list, Ctrl+Space opens it.'),
+            h('li', {}, h('b', { text: 'Keys' }), ': Tab and Shift+Tab indent the line or the selected lines (Esc, then Tab, leaves the box); Enter keeps the indentation; Ctrl+/ turns lines into comments and back; Alt+\u2191 and Alt+\u2193 move them; Ctrl+Z undoes all of it.'),
+            h('li', {}, h('b', { text: 'Story' }), ': beside the scene, the paths that come before it with the flags their options set (+ if asks for one at the cursor), what this scene sets and where that matters, what comes after, and the project\u2019s developer notes. ',
+                h('b', { text: 'Notes as comments' }), ' starts a draft with those notes as comments to write under.'),
+            h('li', {}, 'In the Paths tab, each path\u2019s dot shows its scene (ring: developer notes, green: written, gold: a draft) and opens it. A new path\u2019s own scene box has the same aids.'),
+            h('li', {}, 'Unsaved text is kept in this browser and is there again when you come back to the scene or draft.')) : null,
+        ...(hosted ? [] : [h('h3', { text: 'People and world' }),
+            h('ul', {},
+                h('li', {}, h('b', { text: 'Voices' }), ': in the left column of Scenes, each person in the scene has a button. It opens a page of plain text about how they talk, lose their temper and think, with a few lines they might say. The model reads it before it writes them, so changing it changes how they sound. Someone marked \u201cno voice yet\u201d gets only their description; ', h('b', { text: 'Draft it with the model' }), ' writes a first version for you to fix.'),
+                h('li', {}, h('b', { text: 'Set in' }), ' is the month the scene happens. The model is told what is true in the world and the country that month and nothing later, so check it when a later leader\u2019s scene says January 1961.'),
+                h('li', {}, h('b', { text: 'The world' }), ', the country and ', h('b', { text: 'Not true here' }), ' are the facts it goes by. Add a word to Not true here (say, a treaty that never happened) and Check warns about it in every scene from then on, your own included.'),
+                h('li', {}, h('b', { text: 'Plan first' }), ' shows who wants what and which facts the scene will use before a line is written. Change it as you like, then Generate. Leave the box empty and the model plans by itself; ', h('b', { text: 'Show the plan it used' }), ' puts that plan in the box.'))]),
+        ...(hosted ? [] : [h('h3', { text: 'Event, and Build on my draft' }),
+            h('ul', {},
+                h('li', {}, h('b', { text: 'Event' }), ' writes a scene from your developer notes, three drafts at a time. It has more colour than Narration, and it needs notes with something in them; with thin notes it fills up with scenery, and Narration does better. The model gets real events from TNO and Red Flood to go on from, picked to fit your scene, and passages about the same person where those mods have him or her. Of the three drafts, two tell it in plain third person and one has a conversation. Drafts that read like AI are written again before you see them, and a punch line at the end is cut off. Your options and commands stay as they are.'),
+                h('li', {}, h('b', { text: 'The reference folder' }), ' (reference, in the writer\u2019s own folder) holds those events as plain text files. Delete what you don\u2019t want it to learn from. Texts you put in reference/Mine come first. They are other people\u2019s work and stay on this computer.'),
+                h('li', {}, h('b', { text: 'Build on my draft' }), ' is for a scene you wrote. The model tags each sentence Keep, Trim, Move or Cut, and you change what you like. It adds nothing unless you say what. What you keep comes through word for word, with every command, and your draft stays as it is until you put the result in the editor.'),
+                h('li', {}, 'Event is for scenes that ask one question. Scenes that ask several, or whose text changes with a condition, need Narration or Visual novel (Build on my draft works for all of them).'))]),
+        h('h3', { text: 'Old drafts' }),
+        h('p', {}, 'When a scene in the project changes after its draft was made, the draft is marked ', h('span', { class: 'bw-badge draft old', text: 'old draft' }), ' in the list (with a question mark if the writer can\u2019t tell for sure), a red note above the text says so, and publishing it asks first: it would put the older text back. You can look at the project\u2019s version, start again from it, or say ', h('b', { text: 'My draft is fine' }), ', which stops the warning until the project\u2019s version changes again. The draft itself is never changed for you.'),
         h('h3', { text: 'The draft format' }),
         h('pre', { style: 'white-space:pre-wrap;background:var(--bg);padding:10px;border-radius:6px', text:
 `## PATH TR_Inonu_Railways
@@ -2237,28 +3278,33 @@ Option: Send the gendarmes.
             hosted ? null : h('li', {}, 'Tool and README: ', h('code', { text: 'LocalAI\\tools\\bns-writer' }), '.')));
 
     // =============================== generation, prompt preview ===============================
-    async function runGeneration(job, editor, log, onDone) {
+    // here: whether the editor still shows what is being written; started: the first text is about to replace the editor's.
+    async function runGeneration(job, editor, log, onDone, { here = () => true, started = () => {} } = {}) {
         setRunning(true);
-        let first = true;
+        let first = true, sceneBase = '';
+        const begin = () => { if (first) { first = false; if (here()) editor.value = ''; Promise.resolve(started(sceneBase)).catch(() => {}); } };
         try {
             await stream('/api/generate', job, e => {
                 if (e.type === 'token') {
-                    if (first) { editor.value = ''; first = false; }
+                    begin();
+                    if (!here()) return;
                     editor.value += e.text;
                     editor.scrollTop = editor.scrollHeight;
                 } else if (e.type === 'text') {
                     // A scene written part by part: the assembled scene so far, then the next part streams after it
+                    begin();
+                    if (!here()) return;
                     editor.value = e.text;
-                    first = false;
                     editor.scrollTop = editor.scrollHeight;
                 } else if (e.type === 'status') logTo(log, e.message);
                 else if (e.type === 'prompt') {
+                    sceneBase = e.scene_base || '';
                     logTo(log, `${e.model}: prompt ${e.prompt_tokens} of ${e.ctx} tokens` + (e.trimmed.length ? ` (trimmed: ${e.trimmed.join('; ')})` : '') +
                         (e.examples.length ? `\nexamples: ${e.examples.join(', ')}` : ''));
                 } else if (e.type === 'error') logTo(log, 'Error: ' + e.message);
                 else if (e.type === 'cancelled') logTo(log, 'Stopped.');
                 else if (e.type === 'done') {
-                    editor.value = e.text;
+                    if (here()) editor.value = e.text;
                     // What matters most first: the options added from the brief, and anything that was left out.
                     const fx = e.fixes || [];
                     const added = fx.filter(f => f.startsWith('new option for')).map(f => (f.match(/'([^']+)'/) || [])[1]).filter(Boolean);
@@ -2329,13 +3375,20 @@ Option: Send the gendarmes.
     im.whoRow = h('div', { class: 'bw-row' },
         h('label', { class: 'bw-row bw-sub' }, im.onlyLeaders, 'Only leaders'),
         h('label', { class: 'bw-row bw-sub' }, im.onlyOthers, 'Only non-leaders'));
-    const imagesSide = h('div', { class: 'bw-col' }, im.kindRow, field('Country', im.country),
+    // Portraits: how much they're needed (portrait_need.py). Most of the characters without one can wait.
+    im.prio = h('select', { onchange: () => { store('im.prio', im.prio.value); loadImTargets(); } });
+    options(im.prio, LEVEL_FILTER, store('im.prio') || '');
+    im.prioField = field('Portrait', im.prio);
+    const imagesSide = h('div', { class: 'bw-col' }, im.kindRow, field('Country', im.country), im.prioField,
         h('label', { class: 'bw-row bw-sub' }, im.needs, 'Only ones that still need art'), im.superRow, im.whoRow, im.search, im.count, im.list);
 
     im.title = h('div', { style: 'font-size:16px;font-weight:600', text: 'Pick a leader or event on the left.' });
     im.sub = h('div', { class: 'bw-sub' });
     im.current = h('div', { class: 'bw-imcur' });
     im.infoBox = h('div', { class: 'bw-info', style: 'display:none' });
+    // Events: Use a picture the game has... (another event's or super event's). Its own box, not in infoBox: the 15 s
+    // status check rebuilds infoBox, which would close the picker while you type in it.
+    im.useArt = h('div', { class: 'bw-col', style: 'display:none;gap:4px' });
     im.subject = h('textarea', { rows: 3, placeholder: 'What to draw, in your own words. For a portrait: how the person looks (age, face, hair, uniform). For a flag: colours, layout, emblem. For an event: the moment to show. Write prompt with AI fills in the rest from the game’s data.' });
     im.aiBtn = h('button', { class: 'bw-btn', onclick: () => imPrompt(true) }, 'Write prompt with AI');
     im.quickBtn = h('button', { class: 'bw-btn', onclick: () => imPrompt(false) }, 'Quick prompt');
@@ -2352,7 +3405,9 @@ Option: Send the gendarmes.
     im.sizeSel.addEventListener('change', () => { store('im.size.' + im.kind, im.sizeSel.value); imSizeNote(); });
     // Speed for Qwen drawings (reference portraits, Qwen events): Normal = the 8-step Lightning LoRA, Fast = the 4-step one
     im.speedSel = h('select', {});
-    im.speedSel.addEventListener('change', () => { store('im.speed.' + (im.kind === 'event' && hasScene() ? 'scene' : im.kind), im.speedSel.value); imSizeNote(); });
+    // Speeds are remembered per model for the newer event models, else per kind (a scene apart from a new picture).
+    const speedKey = () => im.kind === 'event' && evNew() ? im.eventModel.value : im.kind === 'event' && hasScene() ? 'scene' : im.kind;
+    im.speedSel.addEventListener('change', () => { store('im.speed.' + speedKey(), im.speedSel.value); imSizeNote(); });
     im.speedField = h('div', { style: 'width:200px;display:none' }, field('Speed', im.speedSel));
     im.sizeNote = h('div', { class: 'bw-sub' });
     im.drawBtn = h('button', { class: 'bw-btn primary', onclick: () => imDraw() }, 'Draw');
@@ -2395,7 +3450,11 @@ Option: Send the gendarmes.
     const twoRefs = () => im.kind === 'portrait' || im.kind === 'flag';     // image 1 is the base, image 2 needs it
     const refSlots = () => twoRefs() ? [1, 2] : [1, 2, 3];
     const refsKey = () => `${im.kind}|${im.target}`;
-    const usesQwen = () => im.kind === 'event' && im.eventModel.value === 'qwen';
+    // An event drawn by a model that takes reference pictures (all but Z-Image Turbo); evNew: one of the newer ones
+    // (FLUX.3 klein: Dec 2026), which draw without the grey canvas and have no Best.
+    const usesQwen = () => im.kind === 'event' && im.eventModel.value !== 'zimage';
+    const evNew = () => usesQwen() && im.eventModel.value !== 'qwen';
+    const evInfo = id => (im.status?.event_engines || []).find(e => e.id === (id || im.eventModel.value));
     const hasRefs = () => twoRefs() ? !!im.refs[1] : usesQwen() && !!(im.refs[1] || im.refs[2] || im.refs[3]);
     const hasScene = () => usesQwen() && !!im.refs[1];
 
@@ -2403,9 +3462,24 @@ Option: Send the gendarmes.
     im.look = h('select', { onchange: () => store('im.look', im.look.value) });
     options(im.look, [['auto', 'Auto (from the direction)'], ['film', 'Film still'], ['photo', 'Press photo'], ['painting', 'Painting'],
         ['cartoon', 'Political cartoon'], ['poster', 'Propaganda poster']], store('im.look') || 'auto');
-    im.eventModel = h('select', { onchange: () => { store('im.eventModel', im.eventModel.value); imKindUi(); imRenderRefs(); imSizeNote(); } });
-    options(im.eventModel, [['qwen', 'Qwen-Image: follows the prompt, can copy reference pictures (slower)'],
-        ['zimage', 'Z-Image Turbo: fast drafts']], store('im.eventModel') || 'qwen');
+    // The model for events. Picking another one makes the helper unload the one in memory; the new one loads with the
+    // next picture (two big models on the GPU at once slowed both to a crawl).
+    im.eventModel = h('select', { onchange: () => {
+        store('im.eventModel', im.eventModel.value); imKindUi(); imRenderRefs(); imSizeNote();
+        call('/api/images/switch', { engine: im.eventModel.value }).then(r => logTo(im.log, r.message), e => logTo(im.log, e.message));
+    } });
+    const EVENT_MODELS = {
+        qwen: 'Qwen-Image-Edit 2511: paints over a grey canvas; has Best',
+        klein3: 'FLUX.3 klein: best in tests, keeps faces and flags (about 10 s)',
+        zimage: 'Z-Image Turbo: fast drafts, no reference pictures',
+    };
+    function imModelOptions() {
+        const list = im.status?.event_engines || Object.keys(EVENT_MODELS).map(id => ({ id, missing: [] }));
+        const keep = im.eventModel.value || store('im.eventModel') || 'qwen';
+        options(im.eventModel, list.map(e => [e.id, (EVENT_MODELS[e.id] || e.label) + (e.missing?.length ? ' (not installed)' : '')]),
+            list.some(e => e.id === keep) ? keep : 'qwen');
+    }
+    imModelOptions();
     im.eventRow = h('div', { class: 'bw-row', style: 'align-items:flex-end' },
         h('div', { style: 'width:220px' }, field('Look', im.look)), h('div', { class: 'grow' }, field('Model', im.eventModel)));
 
@@ -2623,6 +3697,7 @@ Option: Send the gendarmes.
     const imagesWork = h('div', { class: 'bw-col' },
         h('div', { class: 'bw-imhead' }, h('div', { class: 'grow' }, im.title, im.sub), im.current),
         im.infoBox,
+        im.useArt,
         im.eventRow,
         im.refsBlock,
         field('Direction', im.subject),
@@ -2658,15 +3733,15 @@ Option: Send the gendarmes.
         try {
             const supers = im.kind !== 'event' ? '' : im.onlySuper.checked ? 'only' : im.noSuper.checked ? 'hide' : '';
             const who = im.kind !== 'portrait' ? '' : im.onlyLeaders.checked ? 'leaders' : im.onlyOthers.checked ? 'others' : '';
-            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: im.needs.checked ? '1' : '0', q: im.search.value, super: supers, who }));
+            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: im.needs.checked ? '1' : '0', q: im.search.value, super: supers, who, prio: im.kind === 'portrait' ? im.prio.value : '' }));
             if (seq !== im.listSeq) return;
-            const what = { portrait: who === 'leaders' ? 'leaders' : who === 'others' ? 'non-leader characters' : 'characters', flag: 'leaders',
+            const what = { portrait: who === 'leaders' ? 'leaders' : who === 'others' ? 'non-leader characters' : 'characters', flag: 'flags (leaders’ and unified countries’)',
                 event: supers === 'only' ? 'super events' : supers === 'hide' ? 'events (no super events)' : 'events' }[im.kind];
             im.count.textContent = `${r.total} ${what}${im.needs.checked ? ' that need art' : ''}${r.total > r.targets.length ? ` (first ${r.targets.length} shown; pick a country or search)` : ''}`;
             im.list.replaceChildren(...r.targets.map(t => h('div', { class: 'bw-item' + (t.key === im.target ? ' on' : ''), title: t.sub, onclick: () => openImTarget(t.key) },
-                h('span', { class: 'nm grow', style: 'color:var(--text)', text: t.name }),
+                h('span', { class: 'nm grow', style: 'color:var(--text)' }, t.name, realMark(t.real)),
                 t.non_leader ? h('span', { class: 'bw-badge', text: 'not a leader' }) : null,
-                t.badge ? h('span', { class: 'bw-badge' + (t.need ? ' draft' : ''), text: t.badge }) : h('span', { class: 'bw-badge written', text: 'has art' }))));
+                t.level?.level ? levelBadge(t.level) : t.badge ? h('span', { class: 'bw-badge' + (t.need ? ' draft' : ''), text: t.badge }) : h('span', { class: 'bw-badge written', text: 'has art' }))));
             if (!r.targets.length) im.list.replaceChildren(h('div', { class: 'bw-sub', style: 'padding:8px', text: 'Nothing here.' }));
         } catch (e) {
             if (seq === im.listSeq) im.list.replaceChildren(h('div', { class: 'bw-sub bw-bad', style: 'padding:8px', text: e.message }));
@@ -2688,9 +3763,10 @@ Option: Send the gendarmes.
             im.sizeNote.textContent = '';
             im.sizeSel.replaceChildren();               // the last kind's sizes and speed don't apply here
             im.speedField.style.display = 'none';
+            imRenderUseArt();
             return;
         }
-        im.title.textContent = i.name;
+        im.title.replaceChildren(i.name, i.kind === 'portrait' ? realMark(i.real) || '' : '');
         // "Silent Conservatism (Conservatism)": the shown sub-ideology, then the ideology it belongs to when that differs.
         const base = i.ideology_base && i.ideology_base !== 'None' ? i.ideology_base : '';
         const ideo = !i.ideology ? base
@@ -2703,6 +3779,11 @@ Option: Send the gendarmes.
             : null;
         im.current.replaceChildren(h('div', { class: 'bw-sub', style: 'text-align:right' }, 'In the game now: ', h('code', { text: i.current ? i.current.split('/').pop() : 'none' })), cur || '');
         const bits = [];
+        if (i.kind === 'portrait' && REAL_MARKS[i.real?.is]) bits.push(h('div', {}, realMark(i.real), ' ', h('b', { text: i.real.is === 'fictional' ? 'Not a real person: ' : 'Maybe not a real person: ' }),
+            (i.real.is === 'fictional' ? 'there are no photos of them to look up, so describe how they look in the Direction.' : 'not sure they existed.')
+            + (i.real.guess ? ' (Claude’s guess; correct it in the Characters tab.)' : '')));
+        if (i.level?.level) bits.push(h('div', { class: 'bw-row' }, h('b', { text: 'Portrait: ' }), levelBadge(i.level), h('span', { class: 'grow', text: levelWhy(i.level) }),
+            levelPicker(i.asset, i.level, im.log, l => { i.level = l; showImTarget(); loadImTargets(); })));
         if (i.description) bits.push(h('div', {}, h('b', { text: 'Description: ' }), i.description.slice(0, 700)));
         if (i.text) bits.push(h('div', {}, h('b', { text: 'Event text: ' }), i.text.slice(0, 700)));
         if (i.suggestion) bits.push(h('div', {}, h('b', { text: 'Suggested subject (art report): ' }), i.suggestion));
@@ -2715,23 +3796,89 @@ Option: Send the gendarmes.
                     loadImTargets();
                 } catch (e) { logTo(im.log, e.message); }
             };
+            const u = i.unified;
             bits.push(h('div', { class: 'bw-row' }, h('span', { class: 'grow' }, h('b', { text: 'Flag: ' }), {
                 same: `uses ${(i.current || '').split('/').pop()}, the nation’s own flag` + (i.flag_ok ? ': marked fine.' : ', so it may need one of its own.'),
                 none: i.flag_ok ? 'has no flag: marked fine.' : 'has no flag.',
                 missing: `its flag file ${(i.current || '').replace('?missing ', '')} is missing.`,
+                unified: u ? `once ${u.leader_name} unifies ${u.whole} (as ${u.name}), the country flies their own flag${u.leader_flag ? `, ${u.leader_flag.split('/').pop()}` : ''}: ${u.file.split('/').pop()} gives none for them` + (i.flag_ok ? '. Marked fine.' : ', so it may need one.') : '',
             }[i.flag_status] || ''),
             i.flag_status !== 'missing' ? (i.flag_ok
                 ? h('button', { class: 'bw-btn small', title: 'Mark it as needing a flag again', onclick: () => fine(true) }, 'Undo')
-                : h('button', { class: 'bw-btn small', title: 'Clears the mark while the leader keeps this flag; it comes back if the flag changes', onclick: () => fine(false) }, 'This flag is fine')) : null));
+                : h('button', { class: 'bw-btn small', title: u ? 'Clears the mark: the unified country keeps flying their own flag' : 'Clears the mark while the leader keeps this flag; it comes back if the flag changes', onclick: () => fine(false) }, 'This flag is fine')) : null));
         }
-        bits.push(h('div', { class: 'bw-sub' }, 'Put in the game as ', h('code', { text: 'Assets/Resources/' + i.target_file })));
+        bits.push(h('div', { class: 'bw-sub' }, 'Put in the game as ', h('code', { text: 'Assets/Resources/' + i.target_file }),
+            i.unified ? [', set as their flag in ', h('code', { text: i.unified.file.split('/').pop() }), ' (not their own flag)'] : ''));
         im.infoBox.replaceChildren(...bits);
         im.infoBox.style.display = '';
         imRenderRefs();
+        imRenderUseArt();
         if (i.kind === 'flag' && im.status) {
             options(im.shape, Object.entries(im.status.flag_shapes).map(([k, v]) => [k, `${k} (${v[1][0]}×${v[1][1]})`]), i.shape || '3:2');
         }
         imSizeNote();
+    }
+
+    // Use a picture the game has... (events): points the event at another event's or super event's picture instead
+    // of drawing one. Rebuilt only when the event, its picture or the open picker changes (showImTarget runs every 15 s).
+    const shortArt = f => f.replace(/^Art\/(Super)?Events\//, '').replace(/\.(png|jpe?g)$/i, '');
+    function imRenderUseArt() {
+        const i = im.info;
+        const show = !!i && i.kind === 'event' && im.kind === 'event';
+        const sig = JSON.stringify([show, i && i.key, i && i.current, !!im.artPick]);
+        if (sig === im.useArtSig) return;
+        im.useArtSig = sig;
+        if (!show) {
+            im.artPick = null;
+            im.useArt.style.display = 'none';
+            im.useArt.replaceChildren();
+            return;
+        }
+        im.useArt.style.display = '';
+        im.useArt.replaceChildren(
+            h('div', { class: 'bw-row', style: 'flex-wrap:wrap' },
+                h('button', { class: 'bw-btn small' + (im.artPick ? ' on' : ''), onclick: imToggleArtPick,
+                    title: 'Point this event at a picture the game already has, instead of drawing one' }, 'Use a picture the game has…'),
+                h('span', { class: 'bw-sub', text: 'Another event’s or super event’s picture: both events then show it.' })),
+            im.artPick ? im.artPick.el : '');
+        if (im.artPick) im.artPick.focus();
+    }
+    async function imToggleArtPick() {
+        if (im.artPick) { im.artPick = null; return imRenderUseArt(); }
+        let files;
+        try {
+            // Read each time: drawing or sharing a picture changes the list and who uses what.
+            files = (await call('/api/images/event-art')).files;
+        } catch (e) { return logTo(im.log, e.message); }
+        const items = files.map(f => {
+            const by = f.used_by.filter(u => u.id !== im.target).map(u => u.title);
+            const mine = f.file === im.info?.current;
+            return { value: f.file, label: shortArt(f.file), super: f.super, usedBy: by,
+                text: `${shortArt(f.file)} · ${mine ? 'this event’s picture now' + (by.length ? ', also ' : '') : ''}${by.length ? by.join(', ') : mine ? '' : 'no event uses it'}` };
+        });
+        im.artPick = rowPicker({
+            items, onClose: () => { im.artPick = null; imRenderUseArt(); },
+            placeholder: `Filter the game’s ${items.length} event pictures by file name or by an event that uses it…`,
+            toggles: { value: store('im.artWhich') || '', onChange: v => store('im.artWhich', v),
+                options: [{ value: 'super', label: 'Only super event pictures', test: it => it.super },
+                    { value: 'events', label: 'Only event pictures', test: it => !it.super }] },
+            onPick: imUseArt,
+        });
+        imRenderUseArt();
+    }
+    async function imUseArt(it) {
+        const i = im.info;
+        if (!i) return;
+        if (it.value === i.current) return logTo(im.log, `${i.name} already uses ${it.label}.`);
+        const also = it.usedBy.length ? `\n${it.usedBy.join(', ')} ${it.usedBy.length > 1 ? 'keep' : 'keeps'} it too.` : '';
+        if (!confirm(`Use ${it.label} for ${i.name}?\n\nThe picture stays where it is; only ${i.key}’s asset changes (backed up to WriterDrafts/.history first).${also}`)) return;
+        try {
+            const r = await call('/api/images/use-art', { target: i.key, file: it.value });
+            logTo(im.log, r.asset_changed ? `${r.asset} now uses ${r.file}. ${r.unity}` : `${r.asset} already used ${r.file}.`);
+            im.artPick = null;
+            await openImTarget(i.key);
+            loadImTargets();
+        } catch (e) { logTo(im.log, e.message); }
     }
 
     // The "Small" drawing size: image_gen.small_size() does the same sum.
@@ -2753,12 +3900,32 @@ Option: Send the gendarmes.
         options(im.sizeSel, scene ? [['full', `Full (${draw[0]}×${draw[1]})`]] : [['full', `Full (${draw[0]}×${draw[1]})`], ['small', `Small (${small[0]}×${small[1]}), faster`]],
             scene ? 'full' : store('im.size.' + i.kind) || 'full');
         if (im.sizeSel.value === 'small') draw = small;
+        if (i.kind === 'event' && evNew()) {
+            // A newer model: its own steps; Fast = its turbo LoRA, if it has one.
+            const e = evInfo() || { label: im.eventModel.value, steps: '', fast_steps: 0 };
+            im.speedField.style.display = e.fast_steps ? '' : 'none';
+            options(im.speedSel, [['normal', `Normal (${e.steps} steps)`],
+                ...(e.fast_steps ? [['fast', `Fast (${e.fast_steps} steps, Turbo LoRA)` + (e.fast_missing ? ': LoRA missing' : '')]] : [])],
+                store('im.speed.' + im.eventModel.value) || 'normal');
+            const es = im.status.scene_size || draw;
+            im.sizeNote.textContent = (scene ? `Image 1 changed by ${e.label} at ${es[0]}×${es[1]}, saved at ${draw[0]}×${draw[1]}`
+                : `Drawn by ${e.label} at ${draw[0]}×${draw[1]}, saved`) + ` for the game at ${game[0]}×${game[1]}.`
+                + (e.missing?.length ? ` ComfyUI doesn't have ${e.missing.join(', ')} (restart ComfyUI if you just added them).` : '');
+            return;
+        }
         const qwen = ((i.kind === 'portrait' || i.kind === 'flag') && !!im.refs[1]) || usesQwen();
         const fast = im.status.fast_steps;
-        im.speedField.style.display = qwen && (fast || scene) ? '' : 'none';
+        // An event painted from scratch by Qwen also has Best: the full model, no LoRA (a film still instead of the
+        // LoRA's glossy look; Dec 2026).
+        const canvas = i.kind === 'event' && !scene && usesQwen();
+        im.speedField.style.display = qwen && (fast || scene || canvas) ? '' : 'none';
         if (scene) {
             options(im.speedSel, [['normal', `Best (${im.status.scene_steps || 20} steps, about 1 min each)`], ['fast', `Fast (${im.status.steps || 8} steps, rougher)`]],
                 store('im.speed.scene') || 'normal');
+        } else if (canvas) {
+            options(im.speedSel, [['best', `Best (full model, ${im.status.best_steps || 20} steps, about 50 s each)`], ['normal', `Normal (${im.status.steps || 8} steps)`],
+                ...(fast ? [['fast', `Fast (${fast} steps)` + (im.status.fast_missing ? ': LoRA missing' : '')]] : [])],
+                store('im.speed.event') || 'normal');
         } else {
             options(im.speedSel, [['normal', 'Normal (8 steps)'], ['fast', `Fast (${fast} steps)` + (im.status.fast_missing ? ': LoRA missing' : '')]],
                 store('im.speed.' + i.kind) || 'normal');
@@ -2769,7 +3936,7 @@ Option: Send the gendarmes.
                 + `, saved at ${draw[0]}×${draw[1]}, for the game at ${game[0]}×${game[1]}.`;
             return;
         }
-        const by = i.kind === 'event' ? (usesQwen() ? ' by Qwen-Image' : ' by Z-Image Turbo') : '';
+        const by = i.kind === 'event' ? (usesQwen() ? ' by Qwen-Image' + (im.speedSel.value === 'best' ? ' (full model)' : '') : ' by Z-Image Turbo') : '';
         im.sizeNote.textContent = ((i.kind === 'portrait' || i.kind === 'flag') && im.refs[1] ? 'From image 1' + (im.refs[2] ? ' and image 2' : '') + ': drawn by Qwen-Image-Edit' : 'Drawn' + by) +
             ` at ${draw[0]}×${draw[1]}, saved for the game at ${game[0]}×${game[1]}` +
             (i.kind === 'portrait' ? ' with the background removed.' : '.');
@@ -2777,6 +3944,7 @@ Option: Send the gendarmes.
     im.shape.addEventListener('change', imSizeNote);
 
     async function openImTarget(key) {
+        if (key !== im.target) im.artPick = null;
         im.target = key;
         for (const el of im.list.querySelectorAll('.bw-item')) el.classList.toggle('on', el.title.startsWith(key + ' '));
         try {
@@ -2878,7 +4046,7 @@ Option: Send the gendarmes.
                 return h('div', { class: 'bw-card' },
                     h('a', { href: imFileUrl(p.name), target: '_blank', title: 'Open full size' }, h('img', { class: 'full', src: imFileUrl(p.name, { thumb: '1' }), loading: 'lazy' })),
                     game ? h('div', { class: 'bw-game' }, game, h('span', { class: 'bw-sub', text: `${m.game_width}×${m.game_height}` })) : null,
-                    h('div', { class: 'bw-sub', title: m.count > 1 ? 'Pictures drawn together share a seed; the same seed with How many = 1 redraws the first of them' : '', text: `${m.caption || ''} · seed ${m.seed ?? '?'}${m.count > 1 ? ` (${m.index} of ${m.count})` : ''}${m.size === 'small' ? ` · small (${m.width}×${m.height})` : ''}${m.speed === 'fast' ? ` · fast (${m.steps} steps)` : ''}` }),
+                    h('div', { class: 'bw-sub', title: m.count > 1 ? 'Pictures drawn together share a seed; the same seed with How many = 1 redraws the first of them' : '', text: `${m.caption || ''} · seed ${m.seed ?? '?'}${m.count > 1 ? ` (${m.index} of ${m.count})` : ''}${m.size === 'small' ? ` · small (${m.width}×${m.height})` : ''}${m.speed === 'fast' ? ` · fast (${m.steps} steps)` : ''}${m.speed === 'best' ? ` · best (${m.steps} steps)` : ''}${m.engine && m.engine !== 'qwen' && m.engine !== 'zimage' ? ` · ${evInfo(m.engine)?.label || m.engine}` : ''}` }),
                     h('div', { class: 'bw-row' },
                         h('button', { class: 'bw-btn small primary', onclick: () => imUse(p) }, 'Put in the game'),
                         h('button', { class: 'bw-btn small', title: 'Brings back its prompt, seed and reference pictures (same seed + edited prompt = same layout, changed details)', onclick: () => imReuse(m) }, 'Use its prompt'),
@@ -2897,7 +4065,9 @@ Option: Send the gendarmes.
         im.seed.value = m.seed ?? '';
         if (m.shape) im.shape.value = m.shape;
         store('im.size.' + im.kind, m.size || 'full');      // pictures from before the size choice are full size
-        if (m.engine === 'qwen') store('im.speed.' + im.kind, m.speed || 'normal');
+        // A scene (image 1) keeps its speed apart from events painted from scratch, as the Speed box does.
+        if (m.engine === 'qwen') store('im.speed.' + (im.kind === 'event' && (m.refs || []).some(r => r.slot === 1) ? 'scene' : im.kind), m.speed || 'normal');
+        else if (m.engine && m.engine !== 'zimage') store('im.speed.' + m.engine, m.speed || 'normal');
         if (im.kind === 'portrait' || im.kind === 'flag' || im.kind === 'event') {
             const url = r => r.source === 'upload' ? refUrl(r.name) : r.source === 'gallery' ? imFileUrl(r.name, { thumb: '1' })
                 : r.source === 'art' ? artUrl(r.name) : artUrl(im.info?.current || '');
@@ -2970,6 +4140,7 @@ Option: Send the gendarmes.
         try {
             const st = await call('/api/images/status');
             im.status = st;
+            imModelOptions();
             const c = st.comfy;
             im.comfy.textContent = c.stuck ? 'ComfyUI is open but not answering. If it isn\'t busy drawing, find its window ("ComfyUI (close to stop)" on the taskbar), click into it and press Esc.'
                 : !c.up ? `ComfyUI is not running (${c.url}).`
@@ -3001,6 +4172,7 @@ Option: Send the gendarmes.
     function imKindUi() {
         im.superRow.style.display = im.kind === 'event' ? '' : 'none';
         im.whoRow.style.display = im.kind === 'portrait' ? '' : 'none';
+        im.prioField.style.display = im.kind === 'portrait' ? '' : 'none';
         im.shapeField.style.display = im.kind === 'flag' ? '' : 'none';
         im.transparentRow.style.display = im.kind === 'portrait' ? '' : 'none';
         im.refsBlock.style.display = twoRefs() || usesQwen() ? '' : 'none';
@@ -3017,9 +4189,12 @@ Option: Send the gendarmes.
         imKindUi();
     }
 
+    // =============================== EVENT AUDIT (Dec 2026) =================================
+    const audit = EA && !hosted ? EA.createAudit({ h, call, store, editEvent: id => editItems([id], 'events') }) : null;
+
     // =============================== tabs and start-up =====================================
-    const sides = { scenes: sceneSide, paths: pathsSide, events: eventsSide, countries: countriesSide, characters: charsSide, images: imagesSide, export: exportSide, help: h('div', { class: 'bw-sub', text: 'The workflow, the draft format and where files go.' }) };
-    const works = { scenes: sceneWork, paths: contentWork, events: contentWork, countries: countriesWork, characters: charsWork, images: imagesWork, export: exportWork, help: helpWork };
+    const sides = { scenes: sceneSide, paths: pathsSide, events: eventsSide, audit: audit?.side, countries: countriesSide, characters: charsSide, images: imagesSide, export: exportSide, help: h('div', { class: 'bw-sub', text: 'The workflow, the draft format and where files go.' }) };
+    const works = { scenes: sceneWork, paths: contentWork, events: contentWork, audit: audit?.work, countries: countriesWork, characters: charsWork, images: imagesWork, export: exportWork, help: helpWork };
     function switchTab(id) {
         if (!tabBtns[id]) id = id === 'decisions' ? 'paths' : 'scenes';    // a tab that's gone (remembered from before), or not hosted
         state.tab = id;
@@ -3027,6 +4202,8 @@ Option: Send the gendarmes.
         for (const [k, b] of Object.entries(tabBtns)) b.classList.toggle('on', k === id);
         side.replaceChildren(sides[id]);
         work.replaceChildren(works[id]);
+        work.classList.toggle('ea-on', id === 'audit');
+        if (id === 'audit') audit.show();
         if (id === 'export') fillExport();
         if (id === 'paths') refreshTree();
         if (id === 'characters') { charsWork.replaceChildren(chr.work, chr.log); loadCharacters(); }   // back from the Countries tab
@@ -3054,6 +4231,8 @@ Option: Send the gendarmes.
             pillDot.className = 'bw-dot ' + (k.up ? 'up' : 'down');
             pillText.textContent = k.up ? `${k.model} \u00b7 ${k.ctx} ctx` : 'KoboldCpp not running (start "Start Writing AI (Artemis).bat")';
             pill.title = k.up ? `KoboldCpp at ${k.url}` : (k.error || '');
+            sc.thinkRow.style.display = k.up && k.thinks ? '' : 'none';
+            setStyles(st.scene_modes || []);
             if (state.tab === 'images') imStatus();
         } catch { pillDot.className = 'bw-dot down'; pillText.textContent = 'helper not reachable'; }
     }
@@ -3061,31 +4240,61 @@ Option: Send the gendarmes.
     async function resumeIfBusy() {
         if (!state.status?.busy) return;
         const job = state.status.job;
-        const target = job.kind === 'scene' ? { editor: sc.editor, log: sc.log, tab: 'scenes' } : job.kind === 'export' ? { editor: null, log: ex.log, tab: 'export' } : { editor: ct.editor, log: ct.log, tab: job.kind };
+        // A scene's plan and a voice sheet have no draft to stream into; new wording (rewrite) is only shown when it is done.
+        const drafts = ['paths', 'events', 'decisions'].includes(job.kind);
+        const target = job.kind === 'scene' ? { editor: sc.editor, log: sc.log, tab: 'scenes' } : ['plan', 'voice', 'scene_event', 'scene_build'].includes(job.kind) ? { editor: null, log: sc.log, tab: 'scenes' }
+            : job.kind === 'export' ? { editor: null, log: ex.log, tab: 'export' } : { editor: drafts ? ct.editor : null, log: ct.log, tab: drafts ? job.kind : ['paths', 'events'].includes(state.tab) ? state.tab : 'paths' };
         switchTab(target.tab);
         setRunning(true);
         logTo(target.log, `A ${job.kind} job is running (started before this page was opened); following it…`);
-        let since = 0;
+        // A scene's text only goes into the editor while that scene is open (and was all along).
+        const title = job.kind === 'scene' ? String(job.label || '').replace(/^scene\s+/, '') : '';
+        let since = 0, s = null, busy = false, full = '', missed = 0;
+        const c = drafts && !contentDirty() ? startWriting() : null;
+        const planKept = job.kind === 'plan' ? store(`plan.scene.${String(job.label || '').replace(/^plan\s+/, '')}`) : null;
+        if (c) ct.editor.value = '';
         const timer = setInterval(async () => {
+            if (busy) return;
+            busy = true;
             try {
-                const { job: j } = await call(`/api/job?since=${since}`);
-                if (!j) return;
-                if (target.editor && j.text) { target.editor.value = since ? target.editor.value + j.text : j.text; }
+                let j = await call(`/api/job?since=${since}`).then(r => { missed = 0; return r.job; }, () => ++missed < 10 ? null : false);
+                if (j === null && missed) return;           // not reachable just now
+                if (!j || j.id !== job.id) j = { running: false, text: '', text_len: since, result: { type: 'error', message: 'the helper was restarted' } };
+                if (title && !s && state.scene.title === title) s = state.scene;
+                const here = title ? s && state.scene === s : c && state.content === c;
+                full = since && since <= j.text_len ? full + j.text : j.text;
+                if (target.editor && j.text && here) {
+                    if (s) s.streaming = true;
+                    target.editor.value = full;
+                }
                 since = j.text_len;
                 if (!j.running) {
                     clearInterval(timer);
                     setRunning(false);
                     const r = j.result || {};
-                    if (r.type === 'done' && target.editor && r.text) target.editor.value = r.text;
-                    logTo(target.log, r.type === 'done' ? `Finished: ${r.saved_to || ''}` : `Finished (${r.type}${r.message ? ': ' + r.message : ''})`);
-                    refreshDrafts(r.draft);
+                    if (s) {
+                        s.streaming = false;
+                        if (r.type !== 'done' && here && full && s.age) { s.base = j.prompt?.scene_base || s.base; drawAge(); }
+                    }
+                    if (c && r.type === 'done' && r.text) await contentWritten(c, r);
+                    else if (c) stopWriting(c, !!full);
+                    if (c) { markUnsaved(); if (c.back) setView('form', { remember: false }); else refreshForm(); }
+                    if (job.kind === 'rewrite' && r.type === 'done' && state.content.name === r.draft && !contentDirty()) await openDraft(r.draft, { force: true });
+                    if (job.kind === 'plan' && r.type === 'done' && r.plan) {
+                        if (planArrived(r.title, r.plan, planKept)) logTo(sc.log, `Plan for ${r.title} written. Change what you like, then Generate.`);
+                    }
+                    if (r.type === 'done' && title && state.scene.title === title && (here || !sceneDirty())) await openScene(title, { force: true });
+                    if (job.kind === 'scene_event' && r.saved_to && r.title && state.scene.title === r.title && !sceneDirty()) await openScene(r.title, { force: true });
+                    logTo(target.log, r.type === 'done' ? (r.saved_to ? `Finished: ${r.saved_to}` : 'Finished.') : `Finished (${r.type}${r.message ? ': ' + r.message : ''})`);
+                    if (!c) refreshDrafts();
                     refreshCatalog();
                 }
-            } catch { /* keep polling */ }
+            } catch { /* keep polling */ } finally { busy = false; }
         }, 1000);
     }
 
     document.addEventListener('keydown', e => {
+        if (state.tab === 'audit' && audit) audit.key(e);
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
             e.preventDefault();
             if (state.tab === 'scenes') saveScene();
@@ -3099,6 +4308,8 @@ Option: Send the gendarmes.
         }
     });
     window.addEventListener('beforeunload', e => {
+        keepNow('scene');
+        keepNow('content');
         if (sceneDirty() || contentDirty() || charDirty() || coDirty() || uniDirty()) { e.preventDefault(); e.returnValue = ''; }
     });
 
@@ -3126,7 +4337,8 @@ Option: Send the gendarmes.
         if (!hosted) initImages();
         await refreshDrafts(store('ct.draft') || '');
         setView(ct.view, { remember: false });
-        if (store('ct.draft') && state.drafts.some(d => d.name === store('ct.draft'))) openDraft(store('ct.draft'), { force: true });
+        if (store('ct.draft') && state.drafts.some(d => d.name === store('ct.draft'))) await openDraft(store('ct.draft'), { force: true });
+        else keptNew();
         switchTab(state.tab);
         const t = store('sc.title');
         if (t) openScene(t, { force: true });

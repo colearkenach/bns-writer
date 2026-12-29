@@ -21,14 +21,20 @@ sys.path.insert(0, str(HERE))
 
 import characters as CH  # noqa: E402
 import countries as CO  # noqa: E402
+import draft_age as DA  # noqa: E402
 import drafts as D  # noqa: E402
+import event_audit as EA  # noqa: E402
 import image_gen as IG  # noqa: E402
 from bns_writer import SKIP_MARK, Workspace, generate, load_config, make_plan  # noqa: E402
+import guide as GD  # noqa: E402
+import portrait_need as PN  # noqa: E402
+import scene_links as SL  # noqa: E402
 from llm_client import Cancelled, KoboldClient, KoboldError  # noqa: E402
-from project_index import turn_to_date  # noqa: E402
+from project_index import date_to_turn, turn_to_date  # noqa: E402
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
-WEB_FILES = {"index.html": "text/html", "panel.js": "text/javascript", "panel.css": "text/css"}
+WEB_FILES = {"index.html": "text/html", "panel.js": "text/javascript", "panel.css": "text/css",
+             "yarn_tools.js": "text/javascript", "event_audit.js": "text/javascript"}
 VERSION = "1.0.0"
 
 
@@ -139,12 +145,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._node(q.get("title", ""))
             if path == "/api/drafts":
                 return self._json({"drafts": APP.fresh().content_drafts()})
+            if path == "/api/scene-kit":           # what the scene editor's autocomplete and Insert button offer
+                return self._json(SL.kit(APP.fresh()))
+            if path == "/api/scene-context":       # the Story panel: what came before this scene, and what it sets
+                return self._json(SL.context(APP.fresh(), q.get("title", "")))
+            if path == "/api/guide":               # when a scene is set, whose voices are known, the notes that go with it
+                return self._json(GD.about_scene(APP.fresh().ix, q.get("title", "")))
+            if path == "/api/guide/file":
+                rel = q.get("file", "")
+                return self._json({"file": rel, "text": GD.read_file(rel)})
             if path == "/api/draft":
                 return self._draft(q.get("name", ""))
             if path == "/api/tree":
                 return self._tree(q.get("leader", ""), q.get("draft", ""))
             if path == "/api/item":
                 return self._item(q.get("id", ""))
+            if path == "/api/audit":               # the Event audit tab: every event, and the user's marks
+                ws = APP.fresh()
+                if q.get("have") == ws.ix.signature:
+                    return self._json({"sig": ws.ix.signature, "marks": EA.marks(ws)})
+                return self._json({"sig": ws.ix.signature, **EA.audit(ws)})
+            if path == "/api/audit/event":
+                return self._json(EA.detail(APP.fresh(), q.get("id", "")))
             if path == "/api/unity":
                 return self._json(APP.ws.unity_state())
             if path == "/api/country":
@@ -155,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._characters()
             if path == "/api/character":
                 ws = APP.fresh()
-                return self._json(CH.read(Path(ws.ix.res), q.get("key", ""), APP.images.art.fresh().sprites))
+                return self._json(self._char(ws, q.get("key", "")))
             if path == "/api/countries":
                 return self._countries()
             if path == "/api/country/info":
@@ -193,6 +215,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._check(body)
             if path == "/api/save":
                 return self._save(body)
+            if path == "/api/draft-fine":
+                return self._draft_fine(body)
+            if path == "/api/guide/save":
+                rel, history = str(body.get("file") or ""), APP.ws.history_dir / "guide"
+                return self._json({"problems": GD.save_file(rel, str(body.get("text") or ""), history)})
+            if path == "/api/guide/date":
+                return self._guide_date(body)
             if path == "/api/apply-scene":
                 return self._apply_scene(body)
             if path == "/api/export":
@@ -208,12 +237,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._character_save(body)
             if path == "/api/character/new":
                 return self._character_new(body)
+            if path == "/api/character/real":
+                # Real person or not (WriterDrafts/real_people.json): the Characters tab's mark, by asset name.
+                return self._json({"real": CH.set_real(APP.ws, str(body.get("asset") or ""), str(body.get("is") or ""))})
+            if path == "/api/character/portrait-level":
+                # How much they need a portrait (WriterDrafts/portrait_priority.json), by asset name; 0: as suggested.
+                asset = str(body.get("asset") or "")
+                PN.set_level(APP.ws, asset, body.get("level"))
+                return self._json({"level": PN.level_of(asset, PN.people(APP.ws), PN.shown(APP.ws, APP.images.art.fresh()))})
             if path == "/api/country/save":
                 return self._country_save(body)
             if path == "/api/unified/save":
                 return self._unified_save(body)
             if path == "/api/unified/new":
                 return self._unified_new(body)
+            if path == "/api/audit/mark":
+                ids = [str(i) for i in body.get("ids") or []]
+                return self._json({"marks": EA.set_marks(APP.ws, ids, body.get("mark"), body.get("note"))})
             if path == "/api/edit-draft":
                 return self._json(APP.fresh().add_edits(body.get("ids") or [], body.get("draft") or None))
             if path == "/api/draft/rename":
@@ -256,6 +296,7 @@ class Handler(BaseHTTPRequestHandler):
             "counts": {"paths": len(ix.paths), "events": len(ix.events), "decisions": len(ix.decisions),
                        "nodes": len(ix.nodes), "leaders": len(ix.leaders)},
             "index_problems": ix.problems[:20],
+            "scene_modes": ["build", "event"],          # what this helper can do beside narration and the visual novel (Dec 2026)
         }
 
     def _catalog(self) -> dict:
@@ -277,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
     def _node(self, title: str):
         ws = APP.fresh()
         ix = ws.ix
-        original = ix.node_text(title)
+        original = DA.project_text(ws, title) or ix.node_text(title)
         if original is None:
             return self._error(404, f"no node {title}")
         meta = ix.nodes[title]
@@ -289,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             info = {"id": path["id"], "name": path["name"], "description": path["description"], "notes": path["notes"],
                     "date": turn_to_date(path["turn"]), "leader": ix.path_leader.get(title)}
         out = {"title": title, "file": meta["file"], "original": original, "draft": draft, "draft_file": str(draft_path),
-               "path": info}
+               "path": info, "age": DA.age(ws, title)}
         if draft:
             out["problems"] = [p.to_dict() for p in ws.check_scene(title, draft)]
         return self._json(out)
@@ -310,8 +351,11 @@ class Handler(BaseHTTPRequestHandler):
         key = ix.resolve_leader(leader)
         if not key:
             return self._error(404, f"no leader {leader}")
+        scene_drafts = ws.scene_drafts()
         nodes = [{"id": p["id"], "name": p["name"], "x": p["x"], "y": p["y"], "date": turn_to_date(p["turn"]),
-                  "needs": p["needs"], "draft": False} for p in ix.leader_tree(key)]
+                  "needs": p["needs"], "draft": False, "scene": p["scene"] if p["scene"] in ix.nodes else "",
+                  "scene_state": SL.scene_state(ix, p["scene"]), "scene_draft": p["scene"] in scene_drafts}
+                 for p in ix.leader_tree(key)]
         # Paths for this leader in the drafts
         for d in ws.content_drafts():
             text = ws.content_path(d["name"]).read_text(encoding="utf-8-sig", errors="replace")
@@ -355,8 +399,23 @@ class Handler(BaseHTTPRequestHandler):
     def _characters(self):
         ws = APP.fresh()
         res = Path(ws.ix.res)
-        return self._json({"characters": CH.list_all(res, APP.images.art.fresh().sprites),
-                           "ideologies": CH.ideologies(res)})
+        people = CH.real_people(ws)
+        art = APP.images.art.fresh()
+        chars = CH.list_all(res, art.sprites)
+        judged = PN.people(ws)
+        seen = PN.shown(ws, art) if judged else {}
+        for c in chars:
+            c["real"] = people.get(c["asset"]) or {}
+            c["level"] = PN.level_of(c["asset"], judged, seen) if IG.needs_portrait(c["icon"]) else {}
+        return self._json({"characters": chars, "ideologies": CH.ideologies(res)})
+
+    def _char(self, ws, key: str) -> dict:
+        """A character as the Characters tab edits it, with its real-person mark."""
+        c = CH.read(Path(ws.ix.res), key, APP.images.art.fresh().sprites)
+        c["real"] = CH.real_of(ws, c["asset"])
+        judged = PN.people(ws) if IG.needs_portrait(c["icon"]) else {}
+        c["level"] = PN.level_of(c["asset"], judged, PN.shown(ws, APP.images.art.fresh())) if judged else {}
+        return c
 
     def _character_done(self, files: list[str]) -> str:
         APP.images.art.invalidate()
@@ -369,14 +428,14 @@ class Handler(BaseHTTPRequestHandler):
         r = CH.save(ws, key, body.get("values") or {})
         if r["changed"]:
             r["unity"] = self._character_done([r["file"]])
-        r["character"] = CH.read(Path(ws.ix.res), key, APP.images.art.fresh().sprites)
+        r["character"] = self._char(ws, key)
         return self._json(r)
 
     def _character_new(self, body: dict):
         ws = APP.fresh()
         r = CH.create(ws, body)
         r["unity"] = self._character_done(r["created"])
-        r["character"] = CH.read(Path(ws.ix.res), r["key"], APP.images.art.fresh().sprites)
+        r["character"] = self._char(ws, r["key"])
         return self._json(r)
 
     # ---- Countries tab (Dec 2026): country assets and Unified Names
@@ -455,9 +514,14 @@ class Handler(BaseHTTPRequestHandler):
         if not text.strip():
             raise ValueError("nothing to save")
         if body.get("kind") == "scene":
-            f = ws.scene_path(body["title"])
+            title = body["title"]
+            f = ws.scene_path(title)
+            base = body.get("base") or DA.age(ws, title)["base"]          # before the draft is written over
             backup = ws.save_text(f, text)
-            probs = ws.check_scene(body["title"], text)
+            DA.record(ws, title, None if DA.mark(text) == DA.mark(DA.project_text(ws, title)) else base)
+            probs = ws.check_scene(title, text)
+            return self._json({"saved_to": str(f), "name": f.name, "backup": str(backup) if backup else None,
+                               "problems": [p.to_dict() for p in probs], "age": DA.age(ws, title)})
         else:
             f = ws.content_path(body["name"])
             backup = ws.save_text(f, text)
@@ -465,17 +529,34 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"saved_to": str(f), "name": f.name, "backup": str(backup) if backup else None,
                            "problems": [p.to_dict() for p in probs]})
 
+    def _draft_fine(self, body: dict):
+        """The user looked at the project's newer version and keeps the draft: no more warning until the project changes
+        again. now: the mark of the project's text they saw."""
+        ws = APP.fresh()
+        DA.record(ws, body["title"], body["now"])
+        return self._json({"age": DA.age(ws, body["title"])})
+
     def _apply_scene(self, body: dict):
         ws = APP.fresh()
         title, text = body["title"], body.get("text", "")
         probs = ws.check_scene(title, text)
+        # An older draft over a newer scene: ask first. (A page from before this knows only "force".)
+        agreed = body.get("newer_ok") or (DA.mark(DA.project_text(ws, title)) if body.get("force") and "base" not in body else None)
+        ask = DA.refuse(ws, title, text, body.get("base"), agreed)
+        if ask:
+            return self._json({"applied": False, "newer": ask["state"], "now": ask["now"], "original": ask["original"],
+                               "message": ask["message"], "problems": [p.to_dict() for p in probs]})
         errors = [p for p in probs if p.severity == "error"]
         if errors and not body.get("force"):
             return self._json({"applied": False, "problems": [p.to_dict() for p in probs],
                                "message": f"{len(errors)} error(s): fix them first (or apply anyway)"})
+        base = body.get("base") or DA.age(ws, title)["base"]
         ws.save_text(ws.scene_path(title), text)
+        DA.record(ws, title, None if DA.mark(text) == DA.mark(DA.project_text(ws, title)) else base)      # publishing can still fail
         import exporter
         res = exporter.Exporter(ws.ix, ws.drafts_dir).apply_node(title, text)
+        DA.record(ws, title)
+        APP._checked = 0          # the scenes below it in the file have moved: read the index again on the next request
         try:
             unity = ws.notify_unity([res["file"]], log=lambda m: None)
         except Exception as e:  # noqa: BLE001 - the scene is written either way
@@ -544,7 +625,8 @@ class Handler(BaseHTTPRequestHandler):
         if what == "targets":
             APP.fresh()
             return self._json(IG.targets(APP, kind, q.get("iso", ""), q.get("needs") == "1", q.get("q", ""),
-                                         q.get("super", ""), q.get("who", ""), q.get("has_art") == "1"))
+                                         q.get("super", ""), q.get("who", ""), q.get("has_art") == "1",
+                                         "".join(c for c in q.get("prio", "") if c in "1234")))
         if what == "target":
             APP.fresh()
             return self._json({"info": IG.target_info(APP, kind, target)})
@@ -574,6 +656,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, f"no Art folder {folder}")
             files = sorted(f.name for f in d.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg"))
             return self._json({"folder": f"Art/{folder}", "files": files})
+        if what == "event-art":
+            # Every event and super event picture in the game, with the events using each (Use a picture the game has...).
+            APP.fresh()
+            return self._json(IG.event_art(APP))
         if what == "ref-file":
             return self._png(imgs.gallery().ref_file(kind, target, q.get("name", "")))
         if what == "current":
@@ -617,6 +703,10 @@ class Handler(BaseHTTPRequestHandler):
         if what == "use":
             APP.fresh()
             return self._json(IG.put_in_game(APP, body))
+        if what == "use-art":
+            # Points an event at a picture already in the game (another event's or super event's).
+            APP.fresh()
+            return self._json(IG.use_game_art(APP, body))
         if what == "start-comfy":
             cst = imgs.comfy().status()
             if cst["up"]:
@@ -627,7 +717,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"message": IG.start_comfy(imgs.icfg)})
         if what == "free":
             imgs.comfy().free()
+            imgs._engine = None
             return self._json({"message": "Asked ComfyUI to unload its models and free the GPU."})
+        if what == "switch":
+            return self._json({"message": imgs.switch(str(body.get("engine") or ""))})
         if what in ("unload-chat", "load-chat"):
             # The chat model (KoboldCpp) off while drawing, so ComfyUI has the GPU (kobold_ctl).
             import kobold_ctl
@@ -705,8 +798,20 @@ class Handler(BaseHTTPRequestHandler):
             APP.lock.release()
         emit(final)
 
+    def _guide_date(self, body: dict):
+        ix = APP.fresh().ix
+        title = str(body.get("title") or "")
+        about = GD.about_scene(ix, title)
+        if not about["path"]:
+            raise ValueError("this scene doesn't belong to a path, so it has no date of its own")
+        turn = date_to_turn(str(body.get("date") or "")) if body.get("date") else None
+        if body.get("date") and not turn:
+            raise ValueError("the game runs from 1961-01 to 1972-12")
+        GD.set_path_date(about["path"], turn, APP.ws.history_dir / "guide")
+        return self._json(GD.about_scene(ix, title))
+
     def _generate(self, body: dict):
-        kind = body.get("kind")
+        kind = "plan" if body.get("kind") == "scene" and body.get("plan_only") else body.get("kind")     # a plan has no draft
         label = body.get("title") or body.get("leader") or body.get("iso") or body.get("draft") or ""
         job = {"kind": kind, "label": f"{kind} {label}".strip(), "request": body}
 
