@@ -4,9 +4,9 @@
 // read from GitHub; every Save is a commit to your own branch (writer/<your login>), and Send for review opens a pull
 // request for Cole. This file signs in, shows progress, and hands the writer's page (panel.js, the same file the local
 // writer uses) a `hosted` object: call() runs a request in the worker, artUrl() shows the game's pictures.
-import { mount } from './panel.js?v=85375066a8';
+import { mount } from './panel.js?v=e74221a1a2';
 
-const CONFIG = { owner: 'colearkenach', repo: 'BloodandSoil', base: 'main', api: 'https://api.github.com', version: '85375066a8' };
+const CONFIG = { owner: 'colearkenach', repo: 'BloodandSoil', base: 'main', api: 'https://api.github.com', gate: 'https://writer-gatekeeper.write-game.workers.dev', version: 'e74221a1a2' };
 const TOKEN_KEY = 'bns.hosted.token';
 const app = document.getElementById('app');
 
@@ -50,6 +50,7 @@ function ask(op, ...args) {
 
 // ---- token --------------------------------------------------------------------------------
 const getToken = () => localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY) || '';
+const GUEST = 'guest:';            // before a gatekeeper session, where a GitHub token would be
 function forgetToken() { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem(TOKEN_KEY); }
 
 function signInScreen(error) {
@@ -64,10 +65,29 @@ function signInScreen(error) {
         start();
     };
     tok.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
-    app.replaceChildren(h('div', { class: 'bw-offline', style: 'max-width:640px;text-align:left' },
-        h('strong', { text: 'Blood & Soil Writer' }),
-        h('div', { class: 'bw-sub' }, `Write scenes, paths, events, countries and characters for ${CONFIG.owner}/${CONFIG.repo}. Every Save goes to your own branch on GitHub; Send for review asks Cole to take it into the game.`),
-        error ? h('div', { class: 'bw-bad', text: error }) : null,
+    // Someone without a GitHub account: a username and password for the gatekeeper (tools/writer-gatekeeper).
+    const guest = !!CONFIG.gate;
+    const user = h('input', { type: 'text', name: 'username', autocomplete: 'username', spellcheck: 'false', autocapitalize: 'none' });
+    const pass = h('input', { type: 'password', name: 'password', autocomplete: 'current-password' });
+    const keep = h('input', { type: 'checkbox' });
+    keep.checked = true;
+    const enter = h('button', { class: 'bw-btn primary', type: 'submit' }, 'Sign in');
+    const wrong = h('div', { class: 'bw-bad', role: 'alert' });
+    async function guestIn() {
+        if (!user.value.trim()) return user.focus();
+        if (!pass.value) return pass.focus();
+        enter.disabled = true;
+        wrong.textContent = '';
+        try {
+            const r = await fetch(`${CONFIG.gate}/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: user.value, password: pass.value }) });
+            const a = await r.json();
+            if (!r.ok) throw new Error(a.message);
+            forgetToken();
+            (keep.checked ? localStorage : sessionStorage).setItem(TOKEN_KEY, GUEST + a.session);
+            start();
+        } catch (e) { wrong.textContent = e instanceof TypeError ? 'Couldn’t reach the sign-in. Check the connection and try again.' : e.message; enter.disabled = false; }
+    }
+    const tokenForm = [
         h('div', { class: 'bw-field' }, h('label', { text: 'GitHub token' }), tok),
         h('label', { class: 'bw-check' }, remember, 'Remember it on this computer'),
         h('div', {}, h('button', { class: 'bw-btn primary', onclick: go }, 'Sign in')),
@@ -76,8 +96,19 @@ function signInScreen(error) {
                 h('li', {}, 'Cole adds your GitHub account to the repository (Settings > Collaborators); accept the invitation in your email.'),
                 h('li', {}, 'On GitHub: your picture > Settings > Developer settings > Personal access tokens > Tokens (classic) > Generate new token (classic).'),
                 h('li', {}, 'Name it "B&S Writer", pick an expiry, tick the repo box, and Generate. Copy the token and paste it above.')),
-            h('div', { class: 'bw-sub', text: 'A fine-grained token works too if GitHub lets you choose this repository when you make it (Contents and Pull requests: Read and write); for a repository you were invited to, it usually doesn’t, so use a classic one. The token stays in this browser and is only sent to GitHub. Sign out (top right) forgets it.' }))));
-    tok.focus();
+            h('div', { class: 'bw-sub', text: 'A fine-grained token works too if GitHub lets you choose this repository when you make it (Contents and Pull requests: Read and write); for a repository you were invited to, it usually doesn’t, so use a classic one. The token stays in this browser and is only sent to GitHub. Sign out (top right) forgets it.' }))];
+    app.replaceChildren(h('div', { class: 'bw-offline', style: 'max-width:640px;text-align:left' },
+        h('strong', { text: 'Blood & Soil Writer' }),
+        h('div', { class: 'bw-sub' }, `Write scenes, paths, events, countries and characters for ${CONFIG.owner}/${CONFIG.repo}. Every Save goes to your own branch on GitHub; Send for review asks Cole to take it into the game.`),
+        error ? h('div', { class: 'bw-bad', text: error }) : null,
+        ...(guest ? [
+            h('form', { style: 'display:contents', onsubmit: e => { e.preventDefault(); guestIn(); } },
+                h('div', { class: 'bw-field' }, h('label', { text: 'Username' }), user),
+                h('div', { class: 'bw-field' }, h('label', { text: 'Password' }), pass),
+                h('label', { class: 'bw-check' }, keep, 'Stay signed in on this computer'),
+                h('div', {}, enter), wrong),
+            h('details', {}, h('summary', { text: 'Sign in with a GitHub token instead' }), ...tokenForm)] : tokenForm)));
+    (guest ? user : tok).focus();
 }
 
 // ---- pictures -----------------------------------------------------------------------------
@@ -143,9 +174,11 @@ function say(text, kind = '') {
 async function refreshBar() {
     try { info = await ask('status'); } catch (e) { return say(e.message, 'bad'); }
     const repoUrl = `https://github.com/${info.owner}/${info.repo}`;
+    const saves = info.exists ? [info.branch, info.ahead ? ` · ${info.ahead} save${info.ahead === 1 ? '' : 's'}` : '', info.behind ? ` · ${info.behind} behind ${info.base}` : ''] : [];
+    if (info.guest) bar.more.querySelector('option[value=github]')?.remove();      // the repository is private: the link wouldn't open
     bar.branch.replaceChildren(info.exists
-        ? h('a', { href: `${repoUrl}/tree/${info.branch}`, target: '_blank', rel: 'noopener', title: `Your saves go to ${info.branch}` },
-            info.branch, info.ahead ? ` · ${info.ahead} save${info.ahead === 1 ? '' : 's'}` : '', info.behind ? ` · ${info.behind} behind ${info.base}` : '')
+        ? info.guest ? h('span', { title: `Your saves go to ${info.branch}` }, ...saves) : h('a', { href: `${repoUrl}/tree/${info.branch}`, target: '_blank', rel: 'noopener', title: `Your saves go to ${info.branch}` },
+            ...saves)
         : h('span', { title: `Your first Save makes the branch ${info.branch} from ${info.base}` }, `${info.base} (your first save makes ${info.branch})`));
     if (info.dryRun) bar.branch.append(h('span', { class: 'bw-badge', title: 'Local test: nothing is sent to GitHub', text: 'dry run' }));
     bar.review.textContent = info.pr ? `Review #${info.pr.number}` : 'Send for review';
@@ -163,7 +196,7 @@ async function retry() {
 }
 
 async function review() {
-    if (info && info.pr) return window.open(info.pr.url, '_blank', 'noopener');
+    if (info && info.pr) return info.guest ? say(`Cole already has this for review (#${info.pr.number}). New saves are added to it.`, 'ok') : window.open(info.pr.url, '_blank', 'noopener');
     if (!info || !info.exists) return say('Save something first: there is nothing to send yet.', 'bad');
     const title = prompt('A title for Cole (what this batch is):', `Writing from ${info.login}`);
     if (title === null) return;
@@ -172,6 +205,7 @@ async function review() {
         const pr = await ask('review', title.trim() || `Writing from ${info.login}`,
             `${body}\n\nSaved with the hosted B&S Writer. Drafts in WriterDrafts/Content still need Export / Publish in the local writer after merging; scenes, characters and countries are already in place.`.trim());
         if (pr.dry) say('Dry run: a pull request would be opened now.', 'ok');
+        else if (info.guest) say(`Sent to Cole for review (#${pr.number}).`, 'ok');
         else { say(`Pull request #${pr.number} ${pr.existed ? 'was already open' : 'opened'}`, 'ok'); window.open(pr.url, '_blank', 'noopener'); }
     } catch (e) { say(e.message, 'bad'); }
     refreshBar();
@@ -229,7 +263,13 @@ async function start() {
     const cfg = { ...CONFIG, ...(dev || {}) };
     if (!dev) cfg.token = getToken();
     if (!dev && !cfg.token) return signInScreen();
-    const line = h('div', { class: 'bw-sub', text: 'Signing in to GitHub…' });
+    if (!dev && cfg.token.startsWith(GUEST)) {
+        if (!CONFIG.gate) { forgetToken(); return signInScreen(); }
+        cfg.api = CONFIG.gate + '/gh';
+        cfg.token = cfg.token.slice(GUEST.length);
+        cfg.guest = true;
+    }
+    const line = h('div', { class: 'bw-sub', text: cfg.guest ? 'Signing in…' : 'Signing in to GitHub…' });
     const meter = h('progress', { style: 'width:100%' });
     app.replaceChildren(h('div', { class: 'bw-offline', style: 'max-width:640px' }, h('strong', { text: 'Blood & Soil Writer' }), line, meter));
     onProgress = m => {
@@ -241,8 +281,9 @@ async function start() {
     let who;
     try {
         who = await ask('init', cfg);
+        if (who.session) for (const st of [localStorage, sessionStorage]) if (st.getItem(TOKEN_KEY)) st.setItem(TOKEN_KEY, GUEST + who.session);     // renewed
     } catch (e) {
-        if (/\b401\b/.test(e.message)) { forgetToken(); return signInScreen('GitHub didn’t accept that token (it may have expired). Make a new one and sign in again.'); }
+        if (/\b401\b/.test(e.message)) { forgetToken(); return signInScreen(cfg.guest ? 'You’ve been signed out. Sign in again; if the password doesn’t work, ask Cole for the new one.' : 'GitHub didn’t accept that token (it may have expired). Make a new one and sign in again.'); }
         if (!dev && /can't see/.test(e.message)) { forgetToken(); return signInScreen(e.message); }
         return app.replaceChildren(h('div', { class: 'bw-offline' }, h('strong', { text: 'Couldn’t sign in' }), h('div', { class: 'bw-sub', text: e.message }),
             h('div', {}, h('button', { class: 'bw-btn', onclick: () => start() }, 'Try again'), ' ',

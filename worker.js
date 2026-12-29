@@ -278,7 +278,7 @@ const OPS = {
         }
         me = { login: user.login, canPush: !!(repo.permissions && repo.permissions.push) };
         cfg.base = cfg.base || repo.default_branch;
-        return { login: me.login, canPush: me.canPush, base: cfg.base };
+        return { login: me.login, canPush: me.canPush, base: cfg.base, session: user.session };
     },
 
     async load() {
@@ -316,7 +316,7 @@ const OPS = {
 
     async status() {
         const out = { branch: S.branch, exists: S.exists, loadedFrom: S.loadedFrom, saves: S.saves, login: me.login,
-            pending: S.pending.size, base: cfg.base, dryRun: !!cfg.dryRun, owner: cfg.owner, repo: cfg.repo };
+            pending: S.pending.size, base: cfg.base, dryRun: !!cfg.dryRun, guest: !!cfg.guest, owner: cfg.owner, repo: cfg.repo };
         if (S.exists && !cfg.dryRun) {
             try {
                 const cmp = await gh('GET', `${R()}/compare/${cfg.base}...${S.branch}`);
