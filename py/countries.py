@@ -23,8 +23,8 @@ import unity_yaml as uy
 
 COUNTRY_SCRIPT = "4c158f44431d2fd42a7ac029736a73a4"     # BaseCountryInfo.cs
 UNIFIED_SCRIPT = "6210ee47e476fd74ba8a5196a4d274fb"     # UnifiedNames.cs
-COUNTRY_ORDER = ["defaultName", "startingLeader", "playable", "yarnTag"]
-UNIFIED_ORDER = ["wholeCountry", "countryISO", "unifiers", "unifyingWars", "unifiedFlag", "priority", "defaultName",
+COUNTRY_ORDER = ["defaultName", "startingLeader", "restoredLeader", "playable", "yarnTag"]
+UNIFIED_ORDER = ["wholeCountry", "countryISO", "unifiers", "unifyingWars", "unifiedFlag", "priority", "capital", "defaultName",
                  "defaultFlag", "useLeaderNames", "governments", "ideologies", "designNotes"]
 TAG_RE = re.compile(r"^[A-Z][A-Z0-9]{1,5}$")
 FLAG_KEY_RE = re.compile(r"^[A-Za-z0-9_{}]+$")
@@ -168,6 +168,7 @@ def _country_path(res: Path, iso: str) -> Path:
 
 def _country(d: dict, iso: str, refs: Refs) -> dict:
     return {"iso": iso, "name": str(d.get("defaultName") or ""), "starting_leader": refs.char(d.get("startingLeader")),
+            "restored_leader": refs.char(d.get("restoredLeader")),
             "playable": _yes(d.get("playable", "1")), "yarn_tag": str(d.get("yarnTag") or "")}
 
 
@@ -203,11 +204,13 @@ def save_country(ws, iso: str, values: dict, refs: Refs) -> dict:
         if not name:
             raise CountryError("the country's name can't be empty")
         text = put("defaultName", CH.yaml_str(name))
-    if "starting_leader" in values:
-        key = str(values["starting_leader"] or "")
-        if key and not key.startswith("Leaders/"):
-            raise CountryError(f"{key} isn't a leader (a starting leader is in Characters/Leaders)")
-        text = put("startingLeader", refs.char_ref(key, "starting leader"))
+    for k, field, what in (("starting_leader", "startingLeader", "starting leader"),
+                           ("restored_leader", "restoredLeader", "restored leader")):
+        if k in values:
+            key = str(values[k] or "")
+            if key and not key.startswith("Leaders/"):
+                raise CountryError(f"{key} isn't a leader (a {what} is in Characters/Leaders)")
+            text = put(field, refs.char_ref(key, what))
     if "playable" in values:
         text = put("playable", "1" if _yes(values["playable"]) else "0")
     if "yarn_tag" in values:
@@ -240,6 +243,7 @@ def _unified(d: dict, name: str, refs: Refs) -> dict:
         "unifiers": [str(u) for u in d.get("unifiers") or [] if u],
         "wars": [w for w in (refs.war(x) for x in d.get("unifyingWars") or []) if w],
         "unified_flag": str(d.get("unifiedFlag") or ""), "priority": priority,
+        "capital": str(d.get("capital") or ""),
         "default_name": str(d.get("defaultName") or ""), "default_flag": refs.sprite(d.get("defaultFlag")),
         "use_leader_names": _yes(d.get("useLeaderNames", "1")),
         "governments": [{"leader": refs.char(g.get("leader")), "name": str(g.get("name") or ""),
@@ -307,6 +311,10 @@ def apply_unified(text: str, values: dict, refs: Refs) -> str:
         text = put(text, "unifiedFlag", CH.yaml_str(flag))
     if "priority" in values:
         text = put(text, "priority", str(_int(values["priority"], "priority")))
+    if "capital" in values:
+        capital = _clean(values["capital"])
+        if capital or re.search(r"^  capital:(?: |$)", text, re.M):      # an older asset without the line: empty already
+            text = put(text, "capital", CH.yaml_str(capital))
     if "default_name" in values:
         text = put(text, "defaultName", CH.yaml_str(_clean(values["default_name"])))
     if "default_flag" in values:
@@ -365,6 +373,7 @@ MonoBehaviour:
   unifyingWars: []
   unifiedFlag:
   priority: 0
+  capital:
   defaultName:
   defaultFlag: {{fileID: 0}}
   useLeaderNames: 1

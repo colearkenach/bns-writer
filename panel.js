@@ -2460,10 +2460,10 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         return s;
     };
     const chr = { list: [], ideologies: [], cur: null, saved: null, isNew: false, loaded: false, pictures: {} };
-    const CHR_KEYS = ['name', 'country_name', 'iso', 'ideology_name', 'ideology', 'sub_ideology', 'description', 'icon', 'flag', 'hesitance', 'pulp'];
+    const CHR_KEYS = ['name', 'country_name', 'map_label', 'iso', 'ideology_name', 'ideology', 'sub_ideology', 'extremity', 'description', 'icon', 'flag', 'hesitance', 'pulp', 'filler', 'not_person', 'always_in', 'always_as', 'breakaway_flag', 'gone_flags'];
     chr.country = h('select', { onchange: () => { store('chr.country', chr.country.value); drawCharList(); } });
     chr.kind = h('select', { onchange: () => { store('chr.kind', chr.kind.value); drawCharList(); } });
-    options(chr.kind, [['all', 'Leaders and others'], ['leaders', 'Leaders'], ['others', 'Other characters (not leaders)']], store('chr.kind') || 'all');
+    options(chr.kind, [['all', 'Leaders and others'], ['leaders', 'Leaders'], ['others', 'Other characters (not leaders)'], ['filler', 'Filler leaders']], store('chr.kind') || 'all');
     chr.prio = h('select', { onchange: () => { store('chr.prio', chr.prio.value); drawCharList(); } });
     options(chr.prio, LEVEL_FILTER, store('chr.prio') || '');
     chr.prioField = field('Portrait', chr.prio);
@@ -2485,6 +2485,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             const r = await call('/api/characters');
             chr.list = r.characters;
             chr.ideologies = r.ideologies;
+            chr.factions = r.factions || null;      // null: a helper started before the where-used list and these fields
             const levels = chr.list.some(c => c.level?.level);      // none on the hosted page
             chr.prioField.style.display = levels ? '' : 'none';
             if (!levels) chr.prio.value = '';
@@ -2499,7 +2500,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         const iso = chr.country.value, kind = chr.kind.value, prio = chr.prio.value;
         const words = chr.search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
         const hits = chr.list.filter(c => (!iso || c.iso === iso || c.folder === iso || c.iso.split('_')[0] === iso)
-            && (kind === 'all' || (kind === 'leaders') === c.leader)
+            && (kind === 'all' || (kind === 'filler' ? c.filler : (kind === 'leaders') === c.leader))
             && (!prio || (c.level?.level && prio.includes(c.level.level)))
             && words.every(w => `${c.name} ${c.asset} ${c.ideology_name}`.toLowerCase().includes(w)))
             .sort((a, b) => (prio ? a.level.level - b.level.level : 0) || a.name.localeCompare(b.name));
@@ -2532,8 +2533,114 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     function newCharacter(preset = {}) {
         if (charDirty() && !confirm(`Discard the unsaved changes to ${chr.cur.name || 'the new character'}?`)) return false;
         showCharacter({ key: '', leader: true, asset: '', iso: chr.country.value || '', name: '', country_name: '', ideology_name: '',
-            ideology: '', sub_ideology: '', description: '', icon: 'Art/CountryLeaders/ZZ_Unknown.png', flag: '', hesitance: 0, pulp: false, ...preset }, true);
+            ideology: '', sub_ideology: '', description: '', icon: 'Art/CountryLeaders/ZZ_Unknown.png', flag: '', hesitance: 0, pulp: false,
+            ...(chr.factions ? { always_in: '', always_as: 3, breakaway_flag: '', gone_flags: [] } : {}), ...preset }, true);
         return true;
+    }
+
+    // Another one of the same country and ideology
+    function newLike(c) {
+        const preset = { leader: c.leader };
+        for (const k of ['iso', 'country_name', 'ideology_name', 'ideology', 'sub_ideology', 'hesitance', 'extremity', 'pulp', 'filler']) if (k in c) preset[k] = c[k];
+        newCharacter(preset);
+    }
+
+    // Where the Countries tab uses a leader: the countries they start in or come back to, and their lines in Unified Names
+    function countryLinks(key) {
+        const box = h('div', { class: 'bw-row bw-colinks' });
+        readCountries().then(() => {
+            const go = (text, title, open) => h('button', { class: 'bw-btn small', title, onclick: async () => { await loadCountries(); switchTab('countries'); open(); } }, text);
+            const links = [
+                ...co.list.filter(x => x.starting_leader === key).map(x => go(`Starts ${x.name}`, `Open ${x.name} in the Countries tab`, () => openCountry(x.iso))),
+                ...co.list.filter(x => x.restored_leader === key).map(x => go(`Restored leader of ${x.name}`, `Open ${x.name} in the Countries tab`, () => openCountry(x.iso))),
+                ...co.unified.flatMap(x => x.governments.filter(g => g.leader === key).map(g => go(`${x.id}: “${g.name || x.default_name || x.whole}”`, `Their line in the Unified Names ${x.id}; click to open it`, () => openUnified(x.id)))),
+            ];
+            if (links.length) box.replaceChildren(h('span', { class: 'bw-sub', text: 'In the Countries tab:' }), ...links);
+        }).catch(() => { /* the form works without the links */ });
+        return box;
+    }
+
+    // The flags that mean somebody is gone: a chip for each, and a box that suggests the game's flags
+    function flagChips(c, changed) {
+        const box = h('div', { class: 'bw-unichips' });
+        const known = () => kit.data?.flags || [];
+        const list = h('datalist', { id: 'bw-goneflags' });
+        const inp = h('input', { type: 'text', class: 'bw-goneflag', list: 'bw-goneflags', placeholder: 'Add a flag…', 'aria-label': 'Add a flag' });
+        const note = h('span', { class: 'bw-sub' });
+        const suggest = () => {
+            const q = inp.value.trim().toLowerCase(), own = (c.asset || '').toLowerCase();
+            const hits = known().filter(([k]) => q ? k.toLowerCase().includes(q) : own && k.toLowerCase().startsWith(own));
+            list.replaceChildren(...hits.slice(0, 60).map(([k, label]) => h('option', { value: k, text: label || '' })));
+        };
+        const add = () => {
+            const v = inp.value.trim();
+            if (!v) return;
+            if (!/^[A-Za-z0-9_]+$/.test(v)) { note.textContent = 'A flag is letters, digits and _ only.'; return; }
+            inp.value = '';
+            note.textContent = kit.data && !known().some(([k]) => k === v) ? `Nothing in the game sets ${v} yet.` : '';
+            if (!c.gone_flags.includes(v)) { c.gone_flags = [...c.gone_flags, v]; changed(); }
+            draw();
+            inp.focus();
+        };
+        inp.addEventListener('input', suggest);
+        inp.addEventListener('focus', () => { loadKit().then(suggest); });
+        inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+        const btn = h('button', { type: 'button', class: 'bw-btn small', onclick: add }, 'Add');
+        const draw = () => box.replaceChildren(...c.gone_flags.map(v => h('span', { class: 'bw-unichip' }, h('span', { text: v }),
+            h('button', { type: 'button', title: 'Remove', onclick: () => { c.gone_flags = c.gone_flags.filter(x => x !== v); changed(); draw(); } }, '×'))), inp, btn, list, note);
+        draw();
+        return box;
+    }
+
+    // Where they're used (char_uses.py): the scenes, events, paths, decisions and panels that name them, and what each does
+    // with them. Read when it's opened; it stays open or closed from one character to the next.
+    const USE_KINDS = [['scenes', 'Scenes', 'scene'], ['events', 'Events', 'event'], ['paths', 'Paths', 'path'], ['decisions', 'Decisions', 'decision'], ['other', 'Panels, goals, wars and battles', 'other']];
+    function usesBox(c) {
+        const say = h('summary', { text: 'Where they’re used' });
+        const body = h('div', { class: 'bw-col', style: 'gap:8px;margin-top:8px' });
+        const box = h('details', { class: 'bw-uses' }, say, body);
+        const openUse = (kind, id) => {
+            if (kind === 'decisions') return showItem(id);
+            switchTab(kind);
+            if (kind === 'scenes') openScene(id); else openItem(id);
+        };
+        const row = (kind, i) => h('div', { class: 'bw-item' + (kind === 'other' ? ' still' : ''), title: i.file, onclick: kind === 'other' ? undefined : () => openUse(kind, i.id) },
+            h('span', { class: 'id', text: i.id }), i.title ? h('span', { class: 'nm', text: i.title }) : null,
+            i.where || i.date ? h('span', { class: 'bw-badge', text: i.where || i.date }) : null, h('span', { class: 'why', text: i.why.join(' · ') }));
+        const show = r => {
+            const total = USE_KINDS.reduce((n, [k]) => n + r[k].length, 0);
+            const count = USE_KINDS.filter(([k]) => r[k].length).map(([k, , one]) => `${r[k].length} ${one}${one === 'other' || r[k].length === 1 ? '' : 's'}`);
+            say.textContent = `Where they’re used: ${total ? count.join(', ') : 'nowhere yet'}`;
+            if (!total) return body.replaceChildren(h('div', { class: 'bw-sub', text: `No scene, event, path, decision or panel names ${c.asset}${r.tree ? `, apart from their own ${r.tree} paths` : ''}. A name in running text doesn’t count.` }));
+            const groups = USE_KINDS.filter(([k]) => r[k].length).map(([k, label]) => {
+                const rows = r[k].map(i => ({ el: row(k, i), text: `${i.id} ${i.title} ${i.where || ''} ${i.why.join(' ')}`.toLowerCase() }));
+                const head = h('b', { text: `${label} (${rows.length})` });
+                return { rows, head, label, el: h('div', {}, head, h('div', { class: 'bw-list' }, ...rows.map(x => x.el))) };
+            });
+            const find = h('input', { type: 'search', placeholder: 'Filter: an id, a title, or “puts them in power”…', 'aria-label': 'Filter where they’re used' });
+            find.addEventListener('input', () => {
+                const words = find.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+                for (const g of groups) {
+                    let n = 0;
+                    for (const x of g.rows) { const hit = words.every(w => x.text.includes(w)); x.el.style.display = hit ? '' : 'none'; if (hit) n++; }
+                    g.el.style.display = n ? '' : 'none';
+                    g.head.textContent = `${g.label} (${n === g.rows.length ? n : `${n} of ${g.rows.length}`})`;
+                }
+            });
+            body.replaceChildren(...[total > 12 ? find : null, r.tree ? h('div', { class: 'bw-sub', text: `Their own path tree has ${r.tree} paths.` }) : null, ...groups.map(g => g.el),
+                h('div', { class: 'bw-sub', text: 'Click a scene, event, path or decision to open it. A name in running text isn’t counted.' })].filter(Boolean));
+        };
+        let asked = false;
+        const load = async () => {
+            if (asked) return;
+            asked = true;
+            body.replaceChildren(h('div', { class: 'bw-sub', text: `Looking through the project (${hosted ? 'up to a minute' : 'a few seconds'} the first time)…` }));
+            try { show(await call('/api/character/uses?key=' + encodeURIComponent(c.key))); }
+            catch (e) { asked = false; body.replaceChildren(h('div', { class: 'bw-sub bw-bad', text: e.message })); }
+        };
+        box.addEventListener('toggle', () => { store('chr.uses', box.open ? '1' : '0'); if (box.open) load(); });
+        if (store('chr.uses') === '1') box.open = true;
+        return box;
     }
 
     function showCharacter(c, isNew = false) {
@@ -2571,12 +2678,24 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             el.addEventListener('change', () => { c[key] = el.value; after?.(); changed(); });
             return el;
         };
-        const pulpBox = () => {
+        const tick = (key, text) => {
             const el = h('input', { type: 'checkbox' });
-            el.checked = !!c.pulp;
-            el.addEventListener('change', () => { c.pulp = el.checked; changed(); });
-            return h('label', { class: 'bw-check' }, el, 'Only shows up in pulp mode');
+            el.checked = !!c[key];
+            el.addEventListener('change', () => { c[key] = el.checked; changed(); });
+            return h('label', { class: 'bw-check' }, el, text);
         };
+        // The map label, extremity, filler and "not a person" (Dec 2026): a helper started before they were added doesn't
+        // read or save them, so they aren't offered then.
+        const more = isNew ? chr.list.some(x => 'filler' in x) : 'filler' in c;
+        const newer = !!chr.factions && 'gone_flags' in c;
+        const ranks = [['2', 'Partner'], ['3', 'Dependent'], ['4', 'Held by force']];
+        if (['0', '1'].includes(String(c.always_as))) ranks.unshift([String(c.always_as), c.always_as ? 'Leader' : 'None']);
+        const factionItems = [['', '(none)'], ...(chr.factions || []).map(([t, n]) => [t, `${n} (${t})`])];
+        if (c.always_in && !factionItems.some(i => i[0] === c.always_in)) factionItems.push([c.always_in, `${c.always_in} (no such faction)`]);
+        const rankSel = sel('always_as', ranks);
+        const rankOn = () => { rankSel.disabled = !c.always_in; };
+        rankOn();
+        const extremes = [['0', 'As their ideology'], ['1', 'Lenient'], ['2', 'Moderate'], ['3', 'Extreme']];
         const ideoItems = [['', '(none)'], ...chr.ideologies.map(i => [i.guid, i.name])];
         const isoItems = [['', '(pick one)'], ...countryItems(true)];
         const hes = [['-3', '-3 (far less hesitant)'], ['-2', '-2'], ['-1', '-1 (less hesitant)'], ['0', '0 (as their ideology)'], ['1', '+1 (more hesitant)'], ['2', '+2'], ['3', '+3 (far more hesitant)']];
@@ -2599,10 +2718,12 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('div', { class: 'bw-row' },
                 h('b', { class: 'grow' }, isNew ? 'New character' : c.name || c.asset, isNew ? null : realMark(c.real)), state_,
                 !isNew && !hosted ? h('button', { class: 'bw-btn small', title: 'Make or change their portrait in the Images tab', onclick: () => drawPortraitFor(c) }, 'Draw a portrait…') : null,
+                !isNew ? h('button', { class: 'bw-btn small', title: 'A new character with the same country, ideology and sub-ideology text; the name, description and pictures start empty', onclick: () => newLike(c) }, 'New like this') : null,
                 !isNew ? h('button', { class: 'bw-btn small', title: 'Undo the unsaved changes', onclick: () => { chr.cur = { ...chr.saved }; renderCharForm(); } }, 'Revert') : null,
                 saveBtn),
             h('div', { class: 'bw-sub', text: isNew ? 'Create writes a new asset in Characters/Leaders/<country> (or Characters/Non-Leaders) and its .meta.'
-                : `${c.file}${c.leader ? '' : ' (not a leader)'}${c.has_paths ? ' · has a path tree' : ''}${c.breakaway ? ' · leads a breakaway state' : ''}${c.pulp ? ' · pulp mode only' : ''}` }));
+                : `${c.file}${c.leader ? '' : ' (not a leader)'}${c.has_paths ? ' · has a path tree' : ''}${c.breakaway ? ' · leads a breakaway state' : ''}${c.pulp ? ' · pulp mode only' : ''}` }),
+            isNew || !c.leader ? null : countryLinks(c.key));
 
         // Real person or not: saved at once to WriterDrafts/real_people.json (not part of the asset, so not Save/Revert).
         const realSel = h('select', { onchange: async () => {
@@ -2631,18 +2752,28 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             renderCharForm();
         }), levelWhy(c.level));
 
-        chr.work.replaceChildren(head, ...newBits,
+        chr.work.replaceChildren(...[head, !isNew && newer ? usesBox(c) : null, ...newBits,
             field('Name', inp('name', { class: 'bw-big', placeholder: 'Their full name' }, suggest)), realField, levelField,
             h('div', { class: 'bw-grid' },
                 field('Country', sel('iso', isoItems, suggest)),
                 field('Country’s name under them', inp('country_name', { placeholder: 'Only if they rename it' })),
+                more ? field('Its label on the map', inp('map_label', { placeholder: 'If that’s too long' })) : null,
                 field('Ideology', sel('ideology', ideoItems)),
                 field('Ideology shown as', inp('ideology_name', { placeholder: 'e.g. Silent Conservatism' })),
-                field('Hesitance', sel('hesitance', hes))),
-            field('Pulp', pulpBox(), 'Pulp mode only (silly, supernatural or super-science). Outside pulp mode a war’s regime change never installs them and the Leaders panel doesn’t list them; events that install them should be ticked Pulp too.'),
+                field('Hesitance', sel('hesitance', hes)),
+                more ? field('Extremity', sel('extremity', extremes)) : null),
+            more ? h('div', { class: 'bw-sub', text: 'Extremity: an extreme leader destroys the countries they beat when a war’s terms are Automatic, and fields penal legions and suicide bombers; a lenient one never does. The two don’t count as friendly governments to each other.' }) : null,
+            more ? field('Role', h('div', { class: 'bw-row', style: 'flex-wrap:wrap;gap:6px 18px' }, tick('filler', 'Filler leader'), tick('not_person', 'Not a person')),
+                'Filler: a war or an event puts them in power only when nobody else fits as well; untick it once they have paths of their own. Not a person: a council, a movement or an empty chair, so it’s never killed, jailed or exiled.') : null,
+            newer && (isNew || c.leader) ? h('div', { class: 'bw-field' }, h('div', { class: 'bw-grid' },
+                field('Always in a faction', sel('always_in', factionItems, rankOn)), field('As its', rankSel)),
+                h('div', { class: 'bw-sub', text: 'The country joins that faction while they govern it, and rejoins whenever it leaves (not while it’s at war with the faction’s leader, or before the faction is founded).' })) : null,
+            newer ? field('Gone when', flagChips(c, changed), 'Story flags that mean they’re tried, shot, dead or exiled: while one is set, nothing puts them in power and the Leaders panel leaves them out. New stories set their fate instead (the Set Fate effect, or <<set_fate>> in a scene).') : null,
+            field('Pulp', tick('pulp', 'Only shows up in pulp mode'), 'Pulp mode only (silly, supernatural or super-science). Outside pulp mode a war’s regime change never installs them and the Leaders panel doesn’t list them; events that install them should be ticked Pulp too.'),
             field('Description', area('description', { rows: 5, class: 'bw-prose' })),
             field('Sub-ideology text', area('sub_ideology', { rows: 3 }), 'Empty: the game shows the ideology’s own description.'),
-            h('div', { class: 'bw-row', style: 'align-items:flex-start;gap:24px' }, picField('icon', 'portrait'), picField('flag', 'flag')));
+            h('div', { class: 'bw-row', style: 'align-items:flex-start;gap:24px' }, picField('icon', 'portrait'), picField('flag', 'flag'),
+                newer && (isNew || c.leader) ? picField('breakaway_flag', 'flag', 'Flag of their breakaway state (empty: the same one)') : null)].filter(Boolean));
         changed();
     }
 
@@ -2681,8 +2812,8 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         draw();
         return box;
     }
-    function picField(key, what) {
-        return pictureField(chr.cur, key, what, { label: what === 'portrait' ? 'Portrait' : 'Flag (as leader; usually none)', onChange: () => chr.changed(), allowNone: what === 'flag' });
+    function picField(key, what, label) {
+        return pictureField(chr.cur, key, what, { label: label || (what === 'portrait' ? 'Portrait' : 'Flag (as leader; usually none)'), onChange: () => chr.changed(), allowNone: what === 'flag' });
     }
 
     const keptNote = hosted ? 'on your branch on GitHub' : 'the previous version is in WriterDrafts/.history';
@@ -2722,9 +2853,9 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     // A country's own asset (Resources/Countries/<ISO>.asset: its name, the leader it starts with, whether the player can
     // pick it, its Yarn tag), its leaders and other characters (opened in the Character Editor, here in this tab), and the
     // Unified Names assets (Resources/UnifiedNames): the name a whole country takes once one of its parts unifies it.
-    const co = { list: [], unified: [], wars: [], ideologies: [], cur: null, saved: null, uni: null, uniSaved: null, uniNew: false, loaded: false, view: 'none' };
-    const CO_KEYS = ['name', 'starting_leader', 'playable', 'yarn_tag'];
-    const UNI_KEYS = ['whole', 'iso', 'unifiers', 'wars', 'unified_flag', 'priority', 'default_name', 'default_flag', 'use_leader_names', 'governments', 'ideologies', 'notes'];
+    const co = { list: [], unified: [], wars: [], ideologies: [], cur: null, saved: null, uni: null, uniSaved: null, uniNew: false, read: false, loaded: false, view: 'none', turn: 0 };
+    const CO_KEYS = ['name', 'starting_leader', 'restored_leader', 'playable', 'yarn_tag'];
+    const UNI_KEYS = ['whole', 'iso', 'unifiers', 'wars', 'unified_flag', 'priority', 'capital', 'default_name', 'default_flag', 'use_leader_names', 'governments', 'ideologies', 'notes'];
     co.show = h('select', { onchange: () => { store('co.show', co.show.value); drawCountryList(); } });
     options(co.show, [['all', 'All countries'], ['playable', 'Playable countries'], ['closed', 'Not playable'], ['unified', 'Unified Names']], store('co.show') || 'all');
     co.search = h('input', { type: 'search', placeholder: 'Name, ISO or leader…', oninput: () => drawCountryList() });
@@ -2752,13 +2883,20 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     }
     const flagImg = (rel, cls = 'bw-coflag') => h('img', { class: cls, src: artUrl(rel), loading: 'lazy', alt: '', onerror: e => { e.target.style.visibility = 'hidden'; } });
 
+    // The country and Unified Names assets, without the tab's page
+    async function readCountries(force) {
+        if (co.read && !force) return;
+        const r = await call('/api/countries');
+        for (const u of r.unified) u.priority = String(u.priority);
+        Object.assign(co, { list: r.countries, unified: r.unified, wars: r.wars, ideologies: r.ideologies, read: true });
+    }
+
     async function loadCountries(force) {
         if (co.loaded && !force) return drawCountryList();
         co.listEl.replaceChildren(h('div', { class: 'bw-sub', style: 'padding:8px', text: 'Reading the countries…' }));
         try {
-            const [r] = await Promise.all([call('/api/countries'), loadCharacters(force)]);
-            for (const u of r.unified) u.priority = String(u.priority);
-            Object.assign(co, { list: r.countries, unified: r.unified, wars: r.wars, ideologies: r.ideologies, loaded: true });
+            await Promise.all([readCountries(true), loadCharacters(force)]);
+            co.loaded = true;
             drawCountryList();
             const last = store('co.iso');
             if (co.view === 'none' && last && co.list.some(c => c.iso === last)) await openCountry(last);
@@ -2813,9 +2951,11 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         if (!leaveSub()) return;
         const same = co.cur?.iso === iso;
         if (!same && coDirty() && !confirm(`Discard the unsaved changes to ${co.cur.name}?`)) return;
+        const turn = ++co.turn;
         try {
             if (!same || reread) {
                 const c = await call('/api/country/info?iso=' + encodeURIComponent(iso));
+                if (turn !== co.turn) return;        // something else was opened while it loaded
                 co.cur = { ...c };
                 co.saved = { ...c };
             }
@@ -2847,6 +2987,13 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         const startSel = h('select');
         options(startSel, [['', '(none)'], ...startItems], c.starting_leader || '');
         startSel.addEventListener('change', () => { c.starting_leader = startSel.value; changed(); drawFlag(); });
+        const backSel = h('select');        // not from a helper started before it was added
+        if ('restored_leader' in c) {
+            const items = leaders.map(p => [p.key, `${p.name} (${p.asset})`]);
+            if (c.restored_leader && !items.some(i => i[0] === c.restored_leader)) items.unshift([c.restored_leader, c.restored_leader]);
+            options(backSel, [['', '(whoever led it last)'], ...items], c.restored_leader || '');
+            backSel.addEventListener('change', () => { c.restored_leader = backSel.value; changed(); });
+        }
         const playBox = h('input', { type: 'checkbox' });
         playBox.checked = !!c.playable;
         playBox.addEventListener('change', () => { c.playable = playBox.checked; changed(); });
@@ -2855,13 +3002,33 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             p.icon && !p.icon.startsWith('?') ? h('img', { src: artUrl(p.icon), loading: 'lazy', alt: '' }) : h('span', { class: 'bw-noimg' }),
             h('span', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'n1', text: p.name }),
                 h('div', { class: 'nm', text: p.ideology_name || p.asset }),
+                p.leader && p.country_name ? h('div', { class: 'nm', title: `The country’s name under them: ${p.country_name}`, text: `→ ${p.country_name}` }) : null,
                 h('div', { class: 'bw-row', style: 'gap:4px;flex-wrap:wrap' },
                     p.key === c.starting_leader ? h('span', { class: 'bw-badge', text: 'starts' }) : null,
                     p.iso && p.iso !== c.iso ? h('span', { class: 'bw-badge', title: 'Their country', text: p.iso }) : null,
+                    p.key === c.restored_leader ? h('span', { class: 'bw-badge', title: 'Leads it if it’s restored after an annexation', text: 'restored' }) : null,
+                    p.breakaway ? h('span', { class: 'bw-badge', title: 'Leads a state that breaks away from it', text: 'breakaway' }) : null,
+                    p.filler ? h('span', { class: 'bw-badge', title: 'Put in power only when nobody else fits as well', text: 'filler' }) : null,
                     p.pulp ? h('span', { class: 'bw-badge', text: 'pulp' }) : null)));
-        const section = (title, items, btn, empty) => h('div', { class: 'bw-cosec' },
-            h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: `${title} (${items.length})` }), btn),
-            items.length ? h('div', { class: 'bw-cogrid' }, ...items) : h('div', { class: 'bw-sub', text: empty }));
+        // A long list (the US has 41 leaders) gets a filter
+        const section = (title, who, btn, empty) => {
+            const grid = h('div', { class: 'bw-cogrid' }, ...who.map(card));
+            const none = h('div', { class: 'bw-sub', style: 'display:none', text: 'Nobody matches.' });
+            const find = who.length > 8 ? h('input', { type: 'search', class: 'bw-cofind', placeholder: 'Filter by name, ideology…', 'aria-label': `Filter ${title.toLowerCase()}` }) : null;
+            find?.addEventListener('input', () => {
+                const words = find.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+                let left = 0;
+                who.forEach((p, n) => {
+                    const hit = words.every(w => `${p.name} ${p.asset} ${p.ideology_name} ${p.country_name || ''}`.toLowerCase().includes(w));
+                    grid.children[n].style.display = hit ? '' : 'none';
+                    if (hit) left++;
+                });
+                none.style.display = left ? 'none' : '';
+            });
+            return h('div', { class: 'bw-cosec' },
+                h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: `${title} (${who.length})` }), find, btn),
+                who.length ? grid : h('div', { class: 'bw-sub', text: empty }), none);
+        };
         const names = co.unified.filter(u => u.iso === c.iso || u.unifiers.includes(c.iso));
         const uniItems = names.map(u => h('div', { class: 'bw-item', title: u.file, onclick: () => openUnified(u.id) },
             h('span', { class: 'id', text: u.id }),
@@ -2872,13 +3039,14 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
                 h('div', { class: 'bw-row' }, flagBox, h('b', { class: 'grow', text: `${co.saved.name || c.iso} (${c.iso})` }), state_,
                     h('button', { class: 'bw-btn small', title: 'Undo the unsaved changes', onclick: () => { co.cur = { ...co.saved }; renderCountryForm(); } }, 'Revert'), saveBtn),
                 h('div', { class: 'bw-sub', text: `${c.file} · its flag is the starting leader’s (Characters tab), else Art/CountryFlags/Flag_${c.iso}.png` })),
-            h('div', { class: 'bw-grid' },
+            h('div', { class: 'bw-grid top' },
                 field('Name', inp('name', { class: 'bw-big' }), 'Its name at the start; a leader with a name of his own renames it.'),
                 field('Starting leader', startSel),
+                'restored_leader' in c ? field('Restored leader', backSel, 'Leads it if it’s annexed and later restored while its starting leader is dead, jailed or in exile.') : null,
                 field('Yarn tag', inp('yarn_tag', { placeholder: 'e.g. GER' }), 'The tag of its scenes’ Yarn nodes; empty for none.'),
                 field('Playable', h('label', { class: 'bw-check' }, playBox, 'The player can pick it'))),
-            section('Leaders', leaders.map(card), h('button', { class: 'bw-btn small primary', onclick: () => coNewCharacter(true) }, '+ New leader'), 'No leaders yet.'),
-            section('Other characters', others.map(card), h('button', { class: 'bw-btn small', onclick: () => coNewCharacter(false) }, '+ New non-leader'), 'No ministers, generals or others yet.'),
+            section('Leaders', leaders, h('button', { class: 'bw-btn small primary', onclick: () => coNewCharacter(true) }, '+ New leader'), 'No leaders yet.'),
+            section('Other characters', others, h('button', { class: 'bw-btn small', onclick: () => coNewCharacter(false) }, '+ New non-leader'), 'No ministers, generals or others yet.'),
             h('div', { class: 'bw-cosec' },
                 h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: `Unified Names (${names.length})` }),
                     h('button', { class: 'bw-btn small', onclick: () => newUnified({ unifiers: [c.iso] }) }, '+ New Unified Names')),
@@ -2910,6 +3078,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
 
     // The Character Editor, here: its form and log move into this tab (and back when the Characters tab opens).
     function mountCharEditor() {
+        co.turn++;
         co.view = 'character';
         co.work.replaceChildren(
             h('div', { class: 'bw-row' }, co.cur ? h('button', { class: 'bw-btn small', onclick: () => backToCountry() }, `← ${co.saved.name}`) : null,
@@ -2946,7 +3115,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     }
     function newUnified(preset = {}) {
         if (!leaveSub()) return;
-        co.uni = { id: '', whole: '', iso: '', unifiers: [], wars: [], unified_flag: '', priority: '0', default_name: '', default_flag: '',
+        co.uni = { id: '', whole: '', iso: '', unifiers: [], wars: [], unified_flag: '', priority: '0', capital: '', default_name: '', default_flag: '',
             use_leader_names: true, governments: [], ideologies: [], notes: '', ...preset };
         co.uniSaved = null;
         co.uniNew = true;
@@ -2956,6 +3125,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
 
     function renderUnifiedForm({ keepScroll = false } = {}) {
         const u = co.uni, isNew = co.uniNew;
+        co.turn++;
         co.view = 'unified';
         const state_ = h('span', { class: 'bw-sub bw-unsaved' });
         const saveBtn = h('button', { class: 'bw-btn primary', onclick: () => saveUnified() }, isNew ? 'Create' : 'Save');
@@ -2965,10 +3135,10 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             el.addEventListener('input', () => { u[key] = el.value; changed(); });
             return el;
         };
-        const sel = (key, items) => {
+        const sel = (key, items, after) => {
             const el = h('select');
             options(el, items, String(u[key] ?? ''));
-            el.addEventListener('change', () => { u[key] = el.value; changed(); });
+            el.addEventListener('change', () => { u[key] = el.value; after?.(); changed(); });
             return el;
         };
         const area = (key, attrs = {}) => {
@@ -2978,15 +3148,15 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             return el;
         };
         // A list of ISOs or wars: a chip for each (× removes it) and Add…
-        const chips = (key, items) => {
+        const chips = (key, items, after) => {
             const box = h('div', { class: 'bw-unichips' });
             const draw = () => {
                 const add = h('select');
                 options(add, [['', 'Add…'], ...items.filter(([v]) => !u[key].includes(v))], '');
-                add.addEventListener('change', () => { if (add.value) { u[key] = [...u[key], add.value]; changed(); draw(); } });
+                add.addEventListener('change', () => { if (add.value) { u[key] = [...u[key], add.value]; after?.(); changed(); draw(); } });
                 box.replaceChildren(...u[key].map(v => h('span', { class: 'bw-unichip', title: items.find(i => i[0] === v)?.[1] || v },
                     h('span', { text: v }),
-                    h('button', { type: 'button', title: 'Remove', onclick: () => { u[key] = u[key].filter(x => x !== v); changed(); draw(); } }, '×'))), add);
+                    h('button', { type: 'button', title: 'Remove', onclick: () => { u[key] = u[key].filter(x => x !== v); after?.(); changed(); draw(); } }, '×'))), add);
             };
             draw();
             return box;
@@ -2997,24 +3167,148 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             const pool = chr.list.filter(p => p.leader && isos.some(i => p.folder === i || p.iso === i || (p.iso || '').split('_')[0] === i));
             return (pool.length ? pool : chr.list.filter(p => p.leader)).sort(byName).map(p => [p.key, `${p.name} (${p.asset})`]);
         };
-        const lineRows = (key, who, pickItems, whoLabel) => {
+        const lineRows = (key, who, pickItems, whoLabel, { once = false, onFill, onList, onMove } = {}) => {
             const box = h('div', { class: 'bw-col', style: 'gap:6px' });
+            const addBtn = h('button', { class: 'bw-btn small', onclick: () => { onList?.(); u[key].push({ [who]: '', name: '', flag: '' }); changed(); draw(); } }, '+ Add a line');
+            let rows = [];
+            // What each line can pick. once: whoever has a line already isn't offered on the others.
+            const fill = () => {
+                const all = pickItems();
+                const taken = new Set(once ? u[key].map(g => g[who]).filter(Boolean) : []);
+                for (const { g, s, name } of rows) {
+                    const own = g[who] || '';
+                    const its = all.filter(([v]) => v === own || !taken.has(v));
+                    if (own && !its.some(i => i[0] === own)) its.unshift([own, charByKey(own)?.name || own]);
+                    options(s, [['', `(pick a ${whoLabel})`], ...its], own);
+                    const ownName = who === 'leader' ? charByKey(own)?.country_name : '';
+                    name.placeholder = ownName ? `Empty: the default name, not their own “${ownName}”` : 'Name (empty: the default name)';
+                }
+                const left = all.some(([v]) => !taken.has(v));
+                addBtn.disabled = once && !left;
+                addBtn.title = left ? '' : `Every ${whoLabel} it can have has a line`;
+                onFill?.();
+            };
+            // The handle that moves a line: dragged with the mouse or a finger, or the arrow keys
+            const grip = (g, n) => {
+                const el = h('button', { type: 'button', class: 'bw-grip', title: 'Drag to move this line (or press the up and down arrows)', 'aria-label': `Move line ${n + 1}` }, '⠿');
+                el.addEventListener('keydown', e => {
+                    const to = n + (e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0);
+                    if (to === n || to < 0 || to >= u[key].length) return;
+                    e.preventDefault();
+                    const next = u[key].filter(x => x !== g);
+                    next.splice(to, 0, g);
+                    onMove(next);
+                    box.querySelectorAll('.bw-grip')[to]?.focus();
+                });
+                el.addEventListener('pointerdown', e => {
+                    if (e.button) return;
+                    e.preventDefault();
+                    const line = el.parentElement, at = e.pointerId;
+                    let y = e.clientY, timer = 0;
+                    line.classList.add('moving');
+                    const place = () => {
+                        const others = [...box.querySelectorAll(':scope > .bw-uniline')].filter(x => x !== line);
+                        const before = others.find(x => { const r = x.getBoundingClientRect(); return y < r.top + r.height / 2; });
+                        const spot = before || addBtn.parentElement;
+                        if (line.nextElementSibling !== spot) box.insertBefore(line, spot);
+                    };
+                    const move = ev => { if (ev.pointerId === at) { y = ev.clientY; place(); } };
+                    // Near the top or bottom of the page it scrolls, for a long list
+                    timer = setInterval(() => {
+                        const by = y < 90 ? -14 : y > innerHeight - 60 ? 14 : 0;
+                        if (!by) return;
+                        (work.scrollHeight > work.clientHeight + 1 && getComputedStyle(work).overflowY !== 'visible' ? work : document.scrollingElement).scrollBy(0, by);
+                        place();
+                    }, 30);
+                    const end = ev => {
+                        if (ev.pointerId !== at) return;
+                        clearInterval(timer);
+                        for (const [t, f] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) window.removeEventListener(t, f);
+                        line.classList.remove('moving');
+                        const next = [...box.querySelectorAll(':scope > .bw-uniline')].map(x => x.line_);
+                        if (ev.type === 'pointercancel') draw();
+                        else if (next.some((x, k) => x !== u[key][k])) onMove(next);
+                    };
+                    for (const [t, f] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) window.addEventListener(t, f);
+                });
+                return el;
+            };
             const draw = () => {
+                rows = [];
                 box.replaceChildren(...u[key].map((g, n) => {
-                    let its = pickItems();
-                    if (g[who] && !its.some(i => i[0] === g[who])) its = [[g[who], g[who]], ...its];
                     const s = h('select', { title: whoLabel });
-                    options(s, [['', `(pick a ${whoLabel})`], ...its], g[who] || '');
-                    s.addEventListener('change', () => { g[who] = s.value; changed(); });
-                    const name = h('input', { type: 'text', value: g.name || '', placeholder: 'Name (empty: the default name)' });
+                    s.addEventListener('change', () => { g[who] = s.value; changed(); fill(); });
+                    const name = h('input', { type: 'text', value: g.name || '' });
                     name.addEventListener('input', () => { g.name = name.value; changed(); });
-                    return h('div', { class: 'bw-uniline' }, s, name, pictureField(g, 'flag', 'flag', { onChange: changed, allowNone: true, compact: true }),
-                        h('button', { class: 'bw-btn small', title: 'Remove this line', onclick: () => { u[key].splice(n, 1); changed(); draw(); } }, '×'));
-                }), h('div', {}, h('button', { class: 'bw-btn small', onclick: () => { u[key].push({ [who]: '', name: '', flag: '' }); changed(); draw(); } }, '+ Add a line')));
+                    rows.push({ g, s, name });
+                    const line = h('div', { class: 'bw-uniline' }, onMove ? grip(g, n) : null, s, name, pictureField(g, 'flag', 'flag', { onChange: changed, allowNone: true, compact: true }),
+                        h('button', { class: 'bw-btn small', title: 'Remove this line', onclick: () => { onList?.(); u[key].splice(n, 1); changed(); draw(); } }, '×'));
+                    line.line_ = g;
+                    return line;
+                }), h('div', {}, addBtn));
+                fill();
             };
             draw();
-            return box;
+            return { box, draw, fill };
         };
+
+        // Add all of one tag's leaders: the country's own tag (US_) or one of its unifiers' (KO_, OK_ for Russia). A
+        // breakaway state's tag is its leader's asset name (RS_Roberto).
+        const tagSel = h('select', { title: 'Whose leaders', onchange: () => drawTags() });
+        const tagBtn = h('button', { class: 'bw-btn small', onclick: () => addTag() });
+        const tagUndo = h('button', { class: 'bw-btn small', title: 'Put the lines back as they were', onclick: () => undoList() }, 'Undo');
+        const sortTag = h('button', { class: 'bw-btn small', title: 'In the order of the country and its unifiers above; lines of one tag keep their order', onclick: () => sortLines('tag') }, 'Sort by tag');
+        const sortName = h('button', { class: 'bw-btn small', title: 'By the leaders’ names, A to Z', onclick: () => sortLines('name') }, 'Sort by name');
+        const tagNote = h('span', { class: 'bw-sub' });
+        const tagRow = h('div', { class: 'bw-row bw-tagrow' }, tagSel, tagBtn, sortTag, sortName, tagUndo, tagNote);
+        let before = null;       // { list, what }: the lines before the last add, sort or move, until one is added or removed by hand
+        const tagText = t => t.includes('_') ? t : t + '_';
+        const ofTag = (p, t) => p.folder === t || p.iso === t || p.asset === t || (p.iso || '').split('_')[0] === t;
+        const tagLeft = t => {
+            const have = new Set(u.governments.map(g => g.leader));
+            return chr.list.filter(p => p.leader && ofTag(p, t) && !have.has(p.key)).sort(byName);
+        };
+        const tagsNow = () => [...new Set([u.iso, ...u.unifiers].filter(Boolean))];
+        // The order makes no difference in the game: each leader has one line. It's for whoever reads the list.
+        const sorted = how => {
+            const tags = tagsNow(), who = new Map(u.governments.map(g => [g, charByKey(g.leader)]));
+            const rank = g => { const p = who.get(g), n = p ? tags.findIndex(t => ofTag(p, t)) : -1; return !g.leader ? 1e6 : n < 0 ? 1e5 : n; };
+            return u.governments.slice().sort((a, b) => how === 'tag' ? rank(a) - rank(b)
+                : !a.leader - !b.leader || (who.get(a)?.name || a.leader).localeCompare(who.get(b)?.name || b.leader));
+        };
+        const setLines = (list, what) => { before = { list: u.governments, what }; u.governments = list; changed(); leaderLines.draw(); };
+        const sortLines = how => setLines(sorted(how), 'sort');
+        const undoList = () => { u.governments = before.list; before = null; changed(); leaderLines.draw(); };
+        const drawTags = () => {
+            const tags = tagsNow();
+            const names = Object.fromEntries(co.list.map(c => [c.iso, c.name]));
+            const keep = tags.includes(tagSel.value) ? tagSel.value : tags.find(t => tagLeft(t).length) || tags[0] || '';
+            options(tagSel, tags.map(t => { const n = tagLeft(t).length; return [t, `${tagText(t)}${names[t] ? ` ${names[t]}` : ''} (${n ? `${n} to add` : 'all have a line'})`]; }), keep);
+            tagSel.style.display = tags.length > 1 ? '' : 'none';
+            // Without their own country names (a helper started before this was added) the new lines would rename them
+            const known = chr.list.some(p => 'country_name' in p);
+            const n = keep ? tagLeft(keep).length : 0;
+            tagBtn.textContent = keep ? (n ? `+ Add all ${tagText(keep)} leaders (${n})` : `All ${tagText(keep)} leaders have a line`) : '+ Add all leaders of a tag';
+            tagBtn.disabled = !n || !known;
+            tagUndo.style.display = before ? '' : 'none';
+            tagUndo.textContent = before ? `Undo ${before.what}` : '';
+            const same = how => u.governments.length < 2 || sorted(how).every((g, k) => g === u.governments[k]);
+            sortTag.style.display = tags.length > 1 ? '' : 'none';
+            sortTag.disabled = same('tag');
+            sortName.disabled = same('name');
+            tagNote.textContent = !known ? 'Switch the helper off and on once to use this.' : keep ? '' : 'Pick the country it names, or its unifiers, above first.';
+        };
+        // A new line starts as what the game already shows for that leader (UnifiedNames.NameFor and FlagFor), so adding
+        // them changes nothing until a line is edited. An empty one would take away the name on the leader's asset.
+        const addTag = () => {
+            const more = tagLeft(tagSel.value).map(p => {
+                const name = u.use_leader_names ? p.country_name || '' : '';
+                return { leader: p.key, name, flag: name && u.default_flag && p.flag && !p.flag.startsWith('?') ? p.flag : '' };
+            });
+            setLines([...u.governments.filter(g => g.leader || g.name || g.flag), ...more], 'add');
+        };
+        const leaderLines = lineRows('governments', 'leader', leaderPool, 'leader', { once: true, onFill: drawTags, onList: () => { before = null; }, onMove: list => setLines(list, 'move') });
+        const newTags = () => leaderLines.fill();        // the country or its unifiers changed
         const useBox = h('input', { type: 'checkbox' });
         useBox.checked = !!u.use_leader_names;
         useBox.addEventListener('change', () => { u.use_leader_names = useBox.checked; changed(); });
@@ -3029,19 +3323,20 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
                 h('div', { class: 'bw-sub', text: isNew ? 'Create writes Resources/UnifiedNames/<asset name>.asset and its .meta.'
                     : `${u.file} · an event’s effect names it: unify country ISO ${u.id}` })),
             ...(isNew ? [field('Asset name', inp('id', { placeholder: 'e.g. Russia' }), 'Letters, digits and _ only. Events name it: unify country ISO <asset name>.')] : []),
-            h('div', { class: 'bw-grid' },
+            h('div', { class: 'bw-grid top' },
                 field('Whole country', inp('whole', { placeholder: 'e.g. Russia' }), 'What the unified country is (for the editor and the docs).'),
-                field('Names this country', sel('iso', [['', '(none: made of parts)'], ...countryPairs()]), 'Named by these lines whoever leads it (the US: a civil war’s winner takes it over under its own ISO).'),
+                field('Names this country', sel('iso', [['', '(none: made of parts)'], ...countryPairs()], () => newTags()), 'Named by these lines whoever leads it (the US: a civil war’s winner takes it over under its own ISO).'),
                 field('Default name', inp('default_name', { placeholder: 'Empty: the country’s own name' }), 'Its name when no line below fits its leader.'),
-                field('Priority', inp('priority', { type: 'number', step: '1' }), 'When several of these name one country, the highest wins.')),
-            field('Unifiers', chips('unifiers', countryPairs()), 'The countries that can unify it. One takes these names once it has: it won one of the wars below, its flag below is set, or an event’s “unify country” effect named it.'),
+                field('Priority', inp('priority', { type: 'number', step: '1' }), 'When several of these name one country, the highest wins.'),
+                (isNew ? co.unified.some(x => 'capital' in x) : 'capital' in u) ? field('Capital', inp('capital', { placeholder: 'e.g. Paris' }), 'A city, as named on the map: the government moves there once it’s unified, while it holds it. Empty: the capital stays.') : null),
+            field('Unifiers', chips('unifiers', countryPairs(), () => newTags()), 'The countries that can unify it. One takes these names once it has: it won one of the wars below, its flag below is set, or an event’s “unify country” effect named it.'),
             field('Unifying wars', chips('wars', co.wars.map(w => [w, w])), 'The country that takes the winning side’s spoils, if it’s one of the unifiers, has unified it.'),
             field('Unified flag', inp('unified_flag', { placeholder: '{ISO}_RussiaReborn_Reunifier' }), 'Optional: a story flag that means a unifier has unified it; {ISO} is the unifier’s ISO.'),
             h('div', { class: 'bw-row', style: 'align-items:flex-start;gap:24px;flex-wrap:wrap' },
                 pictureField(u, 'default_flag', 'flag', { label: 'Default flag (empty: the leader’s own)', onChange: changed, allowNone: true }),
                 field('Leaders’ own names', h('label', { class: 'bw-check' }, useBox, 'A leader with no line here keeps the country name on his asset, if he has one'))),
-            field('Names by leader', lineRows('governments', 'leader', leaderPool, 'leader'), 'A name (and flag) for each government that can hold the whole country; it comes before the leader’s own name. No name: the default name.'),
-            field('Names by ideology', lineRows('ideologies', 'ideology', () => co.ideologies.map(i => [i.guid, i.name]), 'ideology'), 'For leaders with no line above and no name of their own.'),
+            field('Names by leader', h('div', { class: 'bw-col', style: 'gap:6px' }, tagRow, leaderLines.box), 'A name (and flag) for each government that can hold the whole country; it comes before the leader’s own name. No name: the default name. A leader is offered once; lines added by tag start with the name the leader already gives the country, so nothing changes in the game until you edit one.'),
+            field('Names by ideology', lineRows('ideologies', 'ideology', () => co.ideologies.map(i => [i.guid, i.name]), 'ideology').box, 'For leaders with no line above and no name of their own.'),
             field('Design notes', area('notes', { rows: 4, class: 'bw-prose' }), 'For the editor only: where these names come from, and what’s still open.'));
         changed();
         if (!keepScroll) work.scrollTop = 0;
@@ -3173,8 +3468,8 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('li', {}, h('b', { text: 'Send for review' }), ' (top right) opens a pull request: Cole reads your changes and merges them. Saves after that are added to the same pull request. Once it\u2019s merged, the next visit starts again from the game as it is.'),
             h('li', {}, h('b', { text: 'Scenes' }), ': pick a node, press ', h('b', { text: 'Start from the project\u2019s version' }), ', write, Check, then ', h('b', { text: 'Save into the game' }), ' (its .yarn file on your branch). ', h('b', { text: 'Save draft' }), ' keeps a draft without touching the .yarn file. ', h('b', { text: 'Edit' }), ' / ', h('b', { text: 'Preview' }), ' switch between the Yarn text and the scene as it plays; double-click a line in the preview to edit it.'),
             h('li', {}, h('b', { text: 'Paths, Events' }), ': New makes a draft (in WriterDrafts/Content); write items in the format below, or click an existing path or event to change it in a form. Check, then Save. Cole turns drafts into game content with Export in his writer after merging. An event\u2019s ', h('b', { text: 'World news' }), ' box shows the player a headline when another country gets it.'),
-            h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting leader, Yarn tag and whether it\u2019s playable; its leaders and other characters (click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), '); and its ', h('b', { text: 'Unified Names' }), ' (the name a whole country takes once one of its parts unifies it; an event does it with ', h('code', { text: 'unify country ISO NAMES' }), ').'),
-            h('li', {}, h('b', { text: 'Characters' }), ': every leader and other character: name, country, ideology, texts, portrait and flag (picked from the game\u2019s pictures; new pictures are made on Cole\u2019s PC).'),
+            h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting and restored leader, Yarn tag and whether it\u2019s playable; its leaders and other characters (click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), '); and its ', h('b', { text: 'Unified Names' }), ' (the name a whole country takes once one of its parts unifies it; an event does it with ', h('code', { text: 'unify country ISO NAMES' }), '). ', h('b', { text: 'Add all … leaders' }), ' there makes a line for every leader of one tag.'),
+            h('li', {}, h('b', { text: 'Characters' }), ': every leader and other character: name, country, ideology, texts, portrait and flag, and where they\u2019re used (pictures are picked from the game\u2019s; new pictures are made on Cole\u2019s PC).'),
             h('li', {}, 'If a save fails (no connection, say), the top bar says so and offers ', h('b', { text: 'Retry saving' }), '; don\u2019t close the page until it has. ', h('b', { text: '\u22ef > Bring in main\u2019s latest changes' }), ' updates your branch with what Cole has added since.'))];
     const helpWork = h('div', { class: 'bw-help', style: 'max-width:900px' },
         ...(hosted ? hostedHelp() : [h('h3', { text: 'How it fits together' }),
@@ -3182,7 +3477,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('li', {}, h('b', { text: 'Scenes' }), ': pick a node that is still developer notes and Generate. A node that asks several questions is written one question at a time (opening, then each transition and its options). ', h('b', { text: 'Writing style' }), ' is either ', h('b', { text: 'Narration' }), ' (plain third person, a few text boxes, at most a line of dialogue; the option texts stay as they are) or ', h('b', { text: 'Visual novel' }), ' (mostly dialogue). Every existing option keeps its flags and counters, whatever the model writes; after each option, ', h('b', { text: 'What follows each option' }), ' (Full by default) writes what comes of that choice; in the visual novel style the others react to it and push back. Short is faster. To add choices, ask in the brief ("add an extreme option", "a middle way for question 2"): the new options are planned first (text, a flag of their own, counters on the scene’s scale; listed in the result notes), then written in after the existing ones with their own aftermath. A brief that plainly asks does this by itself; tick ', h('b', { text: 'Add the new options my brief asks for' }), ' when your wording is less direct. The checker compares the draft with the project\u2019s node. Edit, Save, then Publish to Unity (the file is backed up first; an open Unity imports it at once and reports Yarn errors). ', h('b', { text: 'Edit' }), ' / ', h('b', { text: 'Preview' }), ' above the scene switch between the Yarn text and the scene as it plays: portraits, who speaks, the options and what each one does (flags and counters as chips). Double-click a line in the preview to edit it; lines the checker flagged are outlined.'),
             h('li', {}, h('b', { text: 'Paths, Events' }), ': write a brief and Generate. The result is a draft in WriterDrafts/Content in a plain format you can edit. Check it, fix what the checker reports, Save. An event\u2019s ', h('b', { text: 'World news' }), ' (Headline: yes) shows the player a one-line headline when another country gets it.'),
             EA ? h('li', {}, h('b', { text: 'Event audit' }), ': every event in the game, sorted by what it does and who ever gets the pop-up. Filter the list, mark events (Keep, Rewrite, Make it a headline, Cut, Not sure) with a note, and open one for editing. Marks change nothing in the game: they\u2019re your own list, in WriterDrafts/event_review.json.') : null,
-            h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting leader, Yarn tag and whether the player can pick it, written straight into Resources/Countries/<ISO>.asset (backed up first). Its leaders and other characters are listed there: click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), ', to open the Character Editor in the same tab. ', h('b', { text: 'Unified Names' }), ' are the names a whole country takes once one of its parts unifies it (Russia, the US): who can unify it, the wars and flag that mean it has, and a name and flag per leader or ideology. An event unifies one with ', h('code', { text: 'unify country ISO NAMES' }), '.'),
+            h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting leader, Yarn tag and whether the player can pick it, written straight into Resources/Countries/<ISO>.asset (backed up first). Its leaders and other characters are listed there: click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), ', to open the Character Editor in the same tab. ', h('b', { text: 'Unified Names' }), ' are the names a whole country takes once one of its parts unifies it (Russia, the US): who can unify it, the wars and flag that mean it has, and a name and flag per leader or ideology. ', h('b', { text: 'Add all … leaders' }), ' makes a line for every leader of the country’s own tag or one of its unifiers’; each starts with the name that leader already gives the country. An event unifies one with ', h('code', { text: 'unify country ISO NAMES' }), '.'),
             h('li', {}, h('b', { text: 'Export' }), ': ', h('b', { text: 'Publish to Unity' }), ' turns all ticked drafts into the project\u2019s own pipeline and runs BloodandSoil > Build Country Content (in the open editor, or in batch mode with Unity closed). ', h('b', { text: 'Export only' }), ' leaves the build to you. The build creates only assets that don\u2019t exist yet, so to rebuild one from a changed draft, delete its asset first.'),
             h('li', {}, 'New path scenes come out as developer notes; write them properly in Scenes afterwards.'),
             h('li', {}, h('b', { text: 'Images' }), ': portraits, flags and event pictures, drawn by ComfyUI (Z-Image Turbo, the Portrait - New Person workflow\u2019s model) at the game\u2019s sizes: portraits 156\u00d7210 with the background removed, flags 350 wide (3:2 = 350\u00d7233; 5:3, 19:12 and 2:1 too), events 750\u00d7240. Pick a leader or event (the list starts with the ones that need art: placeholder portraits, events without a picture, and leaders who fly the same flag as their nation), write a direction or press ', h('b', { text: 'Write prompt with AI' }), ' (the chat model describes the person, flag or moment: the image model doesn\u2019t know names), then ', h('b', { text: 'Draw' }), '. Pictures are kept in LocalAI\\ComfyUI Output\\Blood and Soil. ', h('b', { text: 'Put in the game' }), ' saves the game-size version under Assets/Resources/Art and sets the leader\u2019s portrait or flag, or the event\u2019s picture, to it (both backed up to WriterDrafts/.history first).'),

@@ -10,6 +10,7 @@ const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.29.5/full/';
 const ROOT = '/project';
 const PYDIR = '/local/tools/bns-writer';     // as deep as on Cole's PC: image_gen.py looks two folders up
 const RES_FOLDERS = ['Paths', 'Events', 'Decisions', 'Wars', 'Characters', 'Factions', 'Countries', 'Story', 'Dialogue', 'UnifiedNames', 'Ideologies'];
+// The other folders (panels, goals, battles...) are only read by "Where they're used": see loadRest.
 const SKIP = new Set(['Assets/Resources/Story/YarnOptionIndex.asset']);     // 1.9 MB the writer never reads
 // Requests that change files: after each one, what it wrote is committed.
 const MUTATING = new Set(['/api/save', '/api/apply-scene', '/api/character/save', '/api/character/new', '/api/country/save',
@@ -222,14 +223,31 @@ async function fetchTexts(oids) {
     return have;
 }
 
-function writeProject(files, texts) {
+// "Where they're used" (char_uses.py) also looks in the folders the writer doesn't edit, about 3,500 files: they're read
+// the first time somebody opens it, not on every visit. Which folders it never looks in is up to char_uses.SKIP.
+let rest = null;
+function loadRest() {
+    rest ||= (async () => {
+        const never = new Set([...RES_FOLDERS, ...pyJson('import json, char_uses\njson.dumps(sorted(char_uses.SKIP))')]);
+        const res = await tree(child(await tree(child(await tree(S.tree), 'Assets').sha), 'Resources').sha);
+        const files = [];
+        await Promise.all(res.filter(e => e.type === 'tree' && !never.has(e.path)).map(async e => {
+            for (const x of await tree(e.sha, true)) {
+                if (x.type === 'blob' && /\.asset$/i.test(x.path)) files.push({ path: `Assets/Resources/${e.path}/${x.path}`, oid: x.sha });
+            }
+        }));
+        putFiles(files, await fetchTexts([...new Set(files.map(f => f.oid))]));
+    })().catch(e => { rest = null; throw e; });
+    return rest;
+}
+
+function putFiles(files, texts) {
     const FS = py.FS;
     const dirs = new Set();
     const mkdir = p => {
         const d = p.slice(0, p.lastIndexOf('/'));
         if (!dirs.has(d)) { FS.mkdirTree(d); dirs.add(d); }
     };
-    S.files = new Map();
     for (const f of files) {
         const text = texts.get(f.oid);
         if (text === undefined) continue;
@@ -241,6 +259,13 @@ function writeProject(files, texts) {
         FS.utime(p, t, t);
         S.files.set(f.path, text);
     }
+    return mkdir;
+}
+
+function writeProject(files, texts) {
+    const FS = py.FS;
+    S.files = new Map();
+    const mkdir = putFiles(files, texts);
     // Pictures as empty files: the pickers list them; the page fetches a picture itself when it shows one.
     const empty = new Uint8Array(0);
     for (const p of S.art.keys()) {
@@ -297,6 +322,7 @@ const OPS = {
     },
 
     async call(path, body) {
+        if (path.startsWith('/api/character/uses')) await loadRest();
         const out = JSON.parse(py.globals.get('hosted_api_handle')(body === undefined ? 'GET' : 'POST', path,
             body === undefined ? null : JSON.stringify(body)));
         let data;

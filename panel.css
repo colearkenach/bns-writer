@@ -203,6 +203,21 @@ img.bw-coflag.big { width: 66px; height: 44px; }
 .bw-uniline > select { flex: 1 1 200px; width: auto; }
 .bw-uniline > input { flex: 2 1 200px; width: auto; }
 .bw-picsmall { margin: 0; }
+.bw-tagrow, .bw-colinks { flex-wrap: wrap; }
+.bw-tagrow select { width: auto; max-width: 100%; }
+.bw-colinks:empty { display: none; }
+.bw-grid.top { align-items: start; }
+.bw-grip { flex: none; background: none; border: 0; color: var(--sub); cursor: grab; font-size: 17px; line-height: 1; padding: 6px 3px; touch-action: none; user-select: none; }
+.bw-grip:hover { color: var(--text); }
+.bw-uniline.moving { border-color: var(--accent); opacity: .85; }
+.bw-uniline.moving .bw-grip { cursor: grabbing; }
+.bw-uses .bw-list { margin-top: 4px; max-height: 300px; }
+.bw-uses .bw-item { flex-wrap: wrap; gap: 2px 8px; }
+.bw-uses .bw-item.still { cursor: default; }
+.bw-uses .bw-item .why { flex-basis: 100%; color: var(--sub); font-size: 12px; }
+input.bw-goneflag { width: 260px; max-width: 100%; }
+.bw-field label.bw-check { text-transform: none; letter-spacing: normal; font-size: 14px; color: var(--text); }
+input.bw-cofind { width: 230px; max-width: 100%; }
 
 @media (max-width: 860px) {
   .bw { height: auto; min-height: 100vh; }

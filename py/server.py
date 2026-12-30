@@ -19,6 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import char_uses as CU  # noqa: E402
 import characters as CH  # noqa: E402
 import countries as CO  # noqa: E402
 import draft_age as DA  # noqa: E402
@@ -178,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/character":
                 ws = APP.fresh()
                 return self._json(self._char(ws, q.get("key", "")))
+            if path == "/api/character/uses":      # the scenes, events, paths, menus... that name them
+                return self._json(CU.uses(APP.fresh(), q.get("key", "")))
             if path == "/api/countries":
                 return self._countries()
             if path == "/api/country/info":
@@ -407,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
         for c in chars:
             c["real"] = people.get(c["asset"]) or {}
             c["level"] = PN.level_of(c["asset"], judged, seen) if IG.needs_portrait(c["icon"]) else {}
-        return self._json({"characters": chars, "ideologies": CH.ideologies(res)})
+        return self._json({"characters": chars, "ideologies": CH.ideologies(res), "factions": CH.factions(res)})
 
     def _char(self, ws, key: str) -> dict:
         """A character as the Characters tab edits it, with its real-person mark."""

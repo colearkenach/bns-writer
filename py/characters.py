@@ -17,17 +17,20 @@ import unity_yaml as uy
 
 SCRIPT_GUID = "4f8c118730b02504ab6455b5611e431a"          # BaseCharacter.cs
 # BaseCharacter's fields in the order the script declares them (missing ones are added in this order).
-ORDER = ["characterName", "countryNewName", "countryISO", "characterIdeologyName", "characterIdeology",
-         "subIdeologyFlavor", "characterDescription", "characterIcon", "characterFlag", "characterPathList",
-         "breakawayLeader", "hesitanceModifier", "pulp"]
-TEXT_FIELDS = {"name": "characterName", "country_name": "countryNewName", "iso": "countryISO",
+ORDER = ["characterName", "countryNewName", "countryMapLabel", "countryISO", "characterIdeologyName", "characterIdeology",
+         "subIdeologyFlavor", "extremity", "characterDescription", "characterIcon", "characterFlag", "breakawayFlag",
+         "characterPathList", "breakawayLeader", "hesitanceModifier", "alwaysInFaction", "alwaysInFactionAs", "pulp",
+         "filler", "goneFlags", "notAPerson"]
+TEXT_FIELDS = {"name": "characterName", "country_name": "countryNewName", "map_label": "countryMapLabel", "iso": "countryISO",
                "ideology_name": "characterIdeologyName", "sub_ideology": "subIdeologyFlavor",
                "description": "characterDescription"}
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
+FLAG_RE = re.compile(r"^[A-Za-z0-9_]{1,120}$")
 ISO_RE = re.compile(r"^[A-Z][A-Z0-9]{1,3}(?:_[A-Za-z0-9]+)?$")
 _GUID = re.compile(r"^guid:\s*([0-9a-f]{32})", re.M)
 _REF = re.compile(r"\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-f]{32}))?")
 PLACEHOLDER = "Art/CountryLeaders/ZZ_Unknown.png"
+RANK_DEFAULT = 3            # BaseCountry.FactionMembershipType: None, Leader, Partner, Dependent, Slave
 PORTRAIT_DIRS = ("CountryLeaders", "CountryCharacters")
 
 
@@ -206,6 +209,19 @@ def ideologies(res: Path) -> list[dict]:
     return out
 
 
+def factions(res: Path) -> list[list[str]]:
+    """[[tag, name], ...], what a leader can always keep the country in (alwaysInFaction)."""
+    out = []
+    for f in sorted((Path(res) / "Factions").glob("*.asset")):
+        try:
+            d = uy.load_file(f)
+        except Exception:  # noqa: BLE001
+            continue
+        if d.get("factionTag"):
+            out.append([str(d["factionTag"]), str(d.get("factionName") or f.stem)])
+    return sorted(out, key=lambda x: x[1].lower())
+
+
 def _asset_path(res: Path, key: str) -> Path:
     """'Leaders/DE/DE_Bormann' or 'Non-Leaders/AG_BenBella' -> the .asset file (never outside Characters)."""
     root = _chars_root(res).resolve()
@@ -239,7 +255,9 @@ def list_all(res: Path, sprites: dict) -> list[dict]:
                     "folder": parts[1] if parts[0] == "Leaders" and len(parts) > 2 else "",
                     "iso": str(d.get("countryISO") or ""), "name": str(d.get("characterName") or f.stem),
                     "ideology_name": str(d.get("characterIdeologyName") or ""),
-                    "pulp": str(d.get("pulp") or "0") == "1",
+                    "country_name": str(d.get("countryNewName") or ""),
+                    "breakaway": str(d.get("breakawayLeader") or "0") == "1",
+                    "pulp": str(d.get("pulp") or "0") == "1", "filler": str(d.get("filler") or "0") == "1",
                     "icon": _sprite_rel(sprites, d.get("characterIcon")),
                     "flag": _sprite_rel(sprites, d.get("characterFlag"))})
     return out
@@ -255,6 +273,14 @@ def read(res: Path, key: str, sprites: dict) -> dict:
         hes = int(str(d.get("hesitanceModifier") or "0"))
     except ValueError:
         hes = 0
+    try:
+        extremity = int(str(d.get("extremity") or "0"))
+    except ValueError:
+        extremity = 0
+    try:
+        always_as = int(str(d.get("alwaysInFactionAs") or RANK_DEFAULT))
+    except ValueError:
+        always_as = RANK_DEFAULT
     return {"key": key, "asset": f.stem, "leader": parts[0] == "Leaders",
             "folder": parts[1] if parts[0] == "Leaders" and len(parts) > 2 else "",
             "file": f.relative_to(Path(res).parent.parent).as_posix(),
@@ -265,7 +291,12 @@ def read(res: Path, key: str, sprites: dict) -> dict:
             "icon": _sprite_rel(sprites, d.get("characterIcon")), "flag": _sprite_rel(sprites, d.get("characterFlag")),
             "has_paths": bool(uy.guid_of(d.get("characterPathList")) if d.get("characterPathList") is not None else ""),
             "breakaway": str(d.get("breakawayLeader") or "0") == "1", "hesitance": hes,
-            "pulp": str(d.get("pulp") or "0") == "1"}
+            "map_label": str(d.get("countryMapLabel") or ""), "extremity": extremity,
+            "pulp": str(d.get("pulp") or "0") == "1", "filler": str(d.get("filler") or "0") == "1",
+            "not_person": str(d.get("notAPerson") or "0") == "1",
+            "always_in": str(d.get("alwaysInFaction") or ""), "always_as": always_as,
+            "breakaway_flag": _sprite_rel(sprites, d.get("breakawayFlag")),
+            "gone_flags": [str(x) for x in d.get("goneFlags") or [] if x]}
 
 
 def _sprite_guid(res: Path, rel: str) -> str:
@@ -288,7 +319,7 @@ def apply(res: Path, text: str, values: dict, ideology_guids: set) -> str:
     for k, field in TEXT_FIELDS.items():
         if k in values:
             v = str(values[k] or "")
-            if k in ("name", "iso", "ideology_name", "country_name"):
+            if k in ("name", "iso", "ideology_name", "country_name", "map_label"):
                 v = re.sub(r"\s+", " ", v).strip()
             else:
                 v = v.replace("\r\n", "\n").strip()
@@ -296,6 +327,8 @@ def apply(res: Path, text: str, values: dict, ideology_guids: set) -> str:
                 raise CharacterError("the name can't be empty")
             if k == "iso" and v and not ISO_RE.match(v):
                 raise CharacterError(f"'{v}' isn't a country code (e.g. DE, or AT_Kurds for a breakaway)")
+            if k == "map_label" and not v and not _has(text, field):
+                continue                # an older asset without the line: empty already
             text = set_field(text, field, yaml_str(v))
     if "ideology" in values:
         g = str(values["ideology"] or "")
@@ -306,6 +339,32 @@ def apply(res: Path, text: str, values: dict, ideology_guids: set) -> str:
         if k in values:
             rel = str(values[k] or "")
             text = set_field(text, field, _ref(_sprite_guid(res, rel), 21300000, 3) if rel else "{fileID: 0}")
+    if "breakaway_flag" in values:
+        rel = str(values["breakaway_flag"] or "")
+        if rel or _has(text, "breakawayFlag"):
+            text = set_field(text, "breakawayFlag", _ref(_sprite_guid(res, rel), 21300000, 3) if rel else "{fileID: 0}")
+    if "always_in" in values:
+        tag = str(values["always_in"] or "").strip()
+        if tag and tag not in {t for t, _n in factions(res)}:
+            raise CharacterError(f"no faction {tag}")
+        if tag or _has(text, "alwaysInFaction"):
+            text = set_field(text, "alwaysInFaction", yaml_str(tag))
+    if "always_as" in values:
+        try:
+            n = int(values["always_as"])
+        except (TypeError, ValueError):
+            n = -1
+        if not 0 <= n <= 4:
+            raise CharacterError("the rank in the faction is 0 (none) to 4 (slave)")
+        if n != RANK_DEFAULT or _has(text, "alwaysInFactionAs"):
+            text = set_field(text, "alwaysInFactionAs", str(n))
+    if "gone_flags" in values:
+        flags = list(dict.fromkeys(str(x).strip() for x in values["gone_flags"] or [] if str(x).strip()))
+        for x in flags:
+            if not FLAG_RE.match(x):
+                raise CharacterError(f"'{x}' isn't a flag (letters, digits and _ only)")
+        if flags or _has(text, "goneFlags"):
+            text = set_field(text, "goneFlags", "\n" + "\n".join(f"  - {yaml_str(x)}" for x in flags) if flags else "[]")
     if "hesitance" in values:
         try:
             n = int(values["hesitance"])
@@ -315,13 +374,23 @@ def apply(res: Path, text: str, values: dict, ideology_guids: set) -> str:
             raise CharacterError("hesitance must be from -3 to 3")
         if n or _has(text, "hesitanceModifier"):
             text = set_field(text, "hesitanceModifier", str(n))
-    if "pulp" in values:
-        # Pulp mode only (BaseCharacter.pulp, Dec 2026): outside pulp mode no regime change installs them and the
-        # Leaders panel doesn't list them.
-        v = values["pulp"]
-        on = v is True or str(v).strip().lower() in ("1", "true", "yes", "on")
-        if on or _has(text, "pulp"):
-            text = set_field(text, "pulp", "1" if on else "0")
+    if "extremity" in values:
+        try:
+            n = int(values["extremity"])
+        except (TypeError, ValueError):
+            n = -1
+        if not 0 <= n <= 3:
+            raise CharacterError("extremity is 0 (as their ideology), 1 lenient, 2 moderate or 3 extreme")
+        if n or _has(text, "extremity"):
+            text = set_field(text, "extremity", str(n))
+    # Ticks. pulp: pulp mode only (outside it no regime change installs them and the Leaders panel doesn't list them).
+    # filler: put in power only when nobody else fits as well. notAPerson: a council or an empty chair, never dead or jailed.
+    for k, field in (("pulp", "pulp"), ("filler", "filler"), ("not_person", "notAPerson")):
+        if k in values:
+            v = values[k]
+            on = v is True or str(v).strip().lower() in ("1", "true", "yes", "on")
+            if on or _has(text, field):
+                text = set_field(text, field, "1" if on else "0")
     return text
 
 
@@ -426,7 +495,9 @@ def create(ws, body: dict) -> dict:
         Path(str(folder) + ".meta").write_text(FOLDER_META.format(guid=uuid.uuid4().hex), encoding="utf-8", newline="\n")
         created.append(Path(str(folder) + ".meta"))
     values = {k: body[k] for k in ("name", "country_name", "ideology_name", "sub_ideology", "description", "ideology",
-                                   "icon", "flag", "hesitance", "pulp") if k in body}
+                                   "icon", "flag", "hesitance", "pulp", "map_label", "extremity", "filler", "not_person",
+                                   "always_in", "always_as", "breakaway_flag", "gone_flags")
+              if k in body}
     values["iso"] = iso
     if not values.get("name"):
         raise CharacterError("give the character a name")
