@@ -2490,6 +2490,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             chr.prioField.style.display = levels ? '' : 'none';
             if (!levels) chr.prio.value = '';
             chr.loaded = true;
+            co.onPeople?.();        // an open Unified Names shows them on its lines
             options(chr.country, [['', 'All countries'], ...countryItems(true)], store('chr.country') || '');
             drawCharList();
             if (!chr.cur) chr.work.replaceChildren(h('div', { class: 'bw-sub', text: 'Pick a character on the left to edit them, or make a new one.' }));
@@ -3171,12 +3172,30 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             const box = h('div', { class: 'bw-col', style: 'gap:6px' });
             const addBtn = h('button', { class: 'bw-btn small', onclick: () => { onList?.(); u[key].push({ [who]: '', name: '', flag: '' }); changed(); draw(); } }, '+ Add a line');
             let rows = [];
+            // A leader's portrait and ideology, beside and under the box that picks them. The ideology is what the game
+            // shows: the leader's own name for it, else the ideology's.
+            const leadBits = s => {
+                const face = h('span', { class: 'bw-uniface' }), ideo = h('div', { class: 'bw-uniideo' });
+                const show = p => {
+                    const base = chr.ideologies.find(i => i.guid === p?.ideology)?.name || '';
+                    const pic = p?.icon && !p.icon.startsWith('?') ? p.icon : '';
+                    if (face.dataset.pic !== pic) {
+                        face.dataset.pic = pic;
+                        face.replaceChildren(...(pic ? [h('img', { src: artUrl(pic), loading: 'lazy', alt: '', onerror: e => e.target.remove() })] : []));
+                    }
+                    face.title = !p ? '' : pic ? p.name : `${p.name}: no portrait`;
+                    ideo.textContent = p?.ideology_name || base;
+                    ideo.title = p?.ideology_name && base && base !== p.ideology_name ? `${p.ideology_name} (${base})` : ideo.textContent;
+                };
+                return { face, box: h('div', { class: 'bw-unilead' }, s, ideo), show };
+            };
             // What each line can pick. once: whoever has a line already isn't offered on the others.
             const fill = () => {
                 const all = pickItems();
                 const taken = new Set(once ? u[key].map(g => g[who]).filter(Boolean) : []);
-                for (const { g, s, name } of rows) {
+                for (const { g, s, name, lead } of rows) {
                     const own = g[who] || '';
+                    lead?.show(charByKey(own));
                     const its = all.filter(([v]) => v === own || !taken.has(v));
                     if (own && !its.some(i => i[0] === own)) its.unshift([own, charByKey(own)?.name || own]);
                     options(s, [['', `(pick a ${whoLabel})`], ...its], own);
@@ -3240,8 +3259,9 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
                     s.addEventListener('change', () => { g[who] = s.value; changed(); fill(); });
                     const name = h('input', { type: 'text', value: g.name || '' });
                     name.addEventListener('input', () => { g.name = name.value; changed(); });
-                    rows.push({ g, s, name });
-                    const line = h('div', { class: 'bw-uniline' }, onMove ? grip(g, n) : null, s, name, pictureField(g, 'flag', 'flag', { onChange: changed, allowNone: true, compact: true }),
+                    const lead = who === 'leader' ? leadBits(s) : null;
+                    rows.push({ g, s, name, lead });
+                    const line = h('div', { class: 'bw-uniline' }, onMove ? grip(g, n) : null, lead?.face, lead?.box || s, name, pictureField(g, 'flag', 'flag', { onChange: changed, allowNone: true, compact: true }),
                         h('button', { class: 'bw-btn small', title: 'Remove this line', onclick: () => { onList?.(); u[key].splice(n, 1); changed(); draw(); } }, '×'));
                     line.line_ = g;
                     return line;
@@ -3308,6 +3328,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             setLines([...u.governments.filter(g => g.leader || g.name || g.flag), ...more], 'add');
         };
         const leaderLines = lineRows('governments', 'leader', leaderPool, 'leader', { once: true, onFill: drawTags, onList: () => { before = null; }, onMove: list => setLines(list, 'move') });
+        co.onPeople = () => leaderLines.fill();
         const newTags = () => leaderLines.fill();        // the country or its unifiers changed
         const useBox = h('input', { type: 'checkbox' });
         useBox.checked = !!u.use_leader_names;

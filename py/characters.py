@@ -255,6 +255,7 @@ def list_all(res: Path, sprites: dict) -> list[dict]:
                     "folder": parts[1] if parts[0] == "Leaders" and len(parts) > 2 else "",
                     "iso": str(d.get("countryISO") or ""), "name": str(d.get("characterName") or f.stem),
                     "ideology_name": str(d.get("characterIdeologyName") or ""),
+                    "ideology": (uy.guid_of(d["characterIdeology"]) or "") if d.get("characterIdeology") is not None else "",
                     "country_name": str(d.get("countryNewName") or ""),
                     "breakaway": str(d.get("breakawayLeader") or "0") == "1",
                     "pulp": str(d.get("pulp") or "0") == "1", "filler": str(d.get("filler") or "0") == "1",
