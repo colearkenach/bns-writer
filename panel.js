@@ -129,6 +129,57 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('code', { text: 'LocalAI\\tools\\bns-writer\\Start BnS Writer.bat' }), ', wait until it says it is ready, then press Retry.'),
         h('div', {}, h('button', { class: 'bw-btn primary', onclick: () => init() }, 'Retry')));
 
+    // ---- AI or Human Made (human_made.py, Dec 2026) -----------------------------------------------
+    // Every picture and every scene, path and event is AI until it's ticked Human Made. made.on: the helper knows it (one started
+    // before this doesn't: then there are no badges, ticks or filters).
+    const made = { on: false, images: new Set(), scenes: new Set(), paths: new Set(), events: new Set() };
+    const madeFields = [];
+    const MADE_WORDS = { ai: 'AI', human: 'Human Made' };
+    function takeMade(r) { for (const k of ['images', 'scenes', 'paths', 'events']) made[k] = new Set(r[k] || []); }
+    async function loadMade() {
+        try { takeMade(await call('/api/made')); made.on = true; } catch { made.on = false; }
+        for (const f of madeFields) f.el.style.display = made.on ? '' : 'none';
+        if (!made.on) for (const f of madeFields) f.sel.value = '';
+    }
+    // A picture nobody made: none, a missing file, or a ZZ_ placeholder
+    const noPicture = rel => !rel || rel.startsWith('?') || /(^|\/)ZZ_[^/]*$/.test(rel);
+    // 'human', 'ai' or '' (no picture) for a picture; the same for several pieces of one thing: AI while any of them is
+    const madeOf = (kind, key) => !made.on || !key || (kind === 'images' && noPicture(key)) ? '' : made[kind].has(key) ? 'human' : 'ai';
+    const madeBoth = (...is) => is.includes('ai') ? 'ai' : is.includes('human') ? 'human' : '';
+    const madeBadge = (is, title) => is ? h('span', { class: 'bw-badge made-' + is, title: title || (is === 'ai' ? 'Made with AI' : 'Made by people'), text: MADE_WORDS[is] }) : null;
+    // A filter for a list; items: more choices than AI and Human Made
+    function madeFilter(key, label, onChange, items = [['', 'AI and Human Made'], ['ai', 'AI'], ['human', 'Human Made']]) {
+        const sel = h('select', { onchange: () => { store(key, sel.value); onChange(); } });
+        options(sel, items, store(key) || '');
+        const el = field(label, sel);
+        el.style.display = 'none';
+        madeFields.push({ el, sel });
+        return { el, sel, get value() { return made.on ? sel.value : ''; } };
+    }
+    // The tick, saved at once
+    function madeTick(kind, key, { label = 'Human Made', title = '', log, after } = {}) {
+        if (!madeOf(kind, key)) return null;
+        const cb = h('input', { type: 'checkbox', onchange: async () => {
+            cb.disabled = true;
+            try { takeMade(await call('/api/made', { kind, key, human: cb.checked })); }
+            catch (e) { cb.checked = !cb.checked; if (log) logTo(log, 'Error: ' + e.message); }
+            cb.disabled = false;
+            madeChanged();
+            after?.();
+        } });
+        cb.checked = made[kind].has(key);
+        return h('label', { class: 'bw-row bw-sub bw-made', title: title || (kind === 'images' ? 'This picture was made by people, not with AI. It counts wherever the picture is used' : 'This text was written by people, not with AI') }, cb, label);
+    }
+    // What the open tab shows of the marks, again
+    function madeChanged() {
+        if (state.tab === 'scenes') { fillSceneNodes(); drawSceneMade(); }
+        else if (state.tab === 'paths') { if (pa.paths) drawTree(pa.paths); }
+        else if (state.tab === 'events') drawEventList();
+        else if (state.tab === 'characters') { if (chr.loaded) drawCharList(); }
+        else if (state.tab === 'countries') { if (co.loaded) drawCountryList(); }
+        else if (state.tab === 'images') loadImTargets();
+    }
+
     // ---- shared widgets ---------------------------------------------------------------------
     function problemList(box, problems, editor) {
         box.replaceChildren();
@@ -204,7 +255,12 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             toggles.onChange?.(b.cb.checked ? b.o.value : '');
             fill();
         });
-        const pool = () => { const on = boxes.find(b => b.cb.checked); return on ? items.filter(on.o.test) : items; };
+        const madeSel = made.on ? h('select', { 'aria-label': 'AI or Human Made', onchange: () => { store('pickMade', madeSel.value); fill(); } }) : null;
+        if (madeSel) options(madeSel, [['', 'AI and Human Made'], ['ai', 'AI'], ['human', 'Human Made']], store('pickMade') || '');
+        const pool = () => {
+            const on = boxes.find(b => b.cb.checked), found = on ? items.filter(on.o.test) : items;
+            return madeSel?.value ? found.filter(it => madeOf('images', it.value) === madeSel.value) : found;
+        };
         const pick = it => { if (it) onPick(it); };
         const mark = () => [...list.children].forEach((el, n) => {
             el.classList.toggle('on', n === active);
@@ -218,7 +274,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             hits = [...exact, ...found.filter(it => !exact.includes(it))].slice(0, 300);
             active = hits.length ? 0 : -1;
             list.replaceChildren(...(hits.length ? hits.map(it => h('button', { type: 'button', class: 'bw-pickitem', role: 'option', title: it.value, onclick: () => pick(it) },
-                h('img', { src: artUrl(it.value), loading: 'lazy', alt: '' }), h('span', { text: it.text })))
+                h('img', { src: artUrl(it.value), loading: 'lazy', alt: '' }), h('span', { class: 'grow', text: it.text }), madeBadge(madeOf('images', it.value))))
                 : [h('div', { class: 'bw-sub', style: 'padding:8px', text: 'Nothing matches.' })]));
             if (found.length > hits.length) list.append(h('div', { class: 'bw-sub', style: 'padding:8px', text: `…and ${found.length - hits.length} more: type more of the name.` }));
             mark();
@@ -233,7 +289,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         fill();
         const el = h('div', { class: 'bw-col', style: 'gap:4px;margin-top:4px' },
             boxes.length ? h('div', { class: 'bw-row', style: 'flex-wrap:wrap' }, ...boxes.map(b => h('label', { class: 'bw-row bw-sub' }, b.cb, b.o.label))) : null,
-            filter, list,
+            madeSel, filter, list,
             h('div', { class: 'bw-row' }, h('button', { class: 'bw-btn small', onclick: onClose }, 'Close')));
         return { el, focus: () => filter.focus() };
     }
@@ -566,6 +622,9 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     sc.onlyNotes.checked = store('sc.onlyNotes') === '1';
     sc.onlyNotes.addEventListener('change', () => store('sc.onlyNotes', sc.onlyNotes.checked ? '1' : '0'));
     sc.list = h('div', { class: 'bw-list' });
+    sc.made = madeFilter('sc.made', 'Writing', () => fillSceneNodes());
+    sc.madeBox = h('span');
+    function drawSceneMade() { sc.madeBox.replaceChildren(madeTick('scenes', state.scene.title, { log: sc.log }) || ''); }
     sc.info = h('div', { class: 'bw-info', text: 'Pick a scene.' });
     sc.brief = h('textarea', { rows: 5, placeholder: 'Optional: what to emphasise, the mood, who else is in the room, how it should land. Ask for new options here too ("add an extreme option", "add a middle way to question 2"). The node, the path, the country\u2019s design note and its stats are sent automatically.' });
     // Two ways to write a scene (Dec 2026): plain narration in the third person, or a visual novel that is mostly dialogue. The
@@ -654,10 +713,10 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         sc.allowNew, 'Add the new options my brief asks for (each with its own flag and counters)');
     const sceneSide = hosted ? h('div', { class: 'bw-col' },
         field('Country', sc.country), field('File', sc.file),
-        h('label', { class: 'bw-row bw-sub' }, sc.onlyNotes, 'Only scenes that are still developer notes'),
+        sc.made.el, h('label', { class: 'bw-row bw-sub' }, sc.onlyNotes, 'Only scenes that are still developer notes'),
         sc.list, sc.info) : h('div', { class: 'bw-col' },
         field('Country', sc.country), field('File', sc.file),
-        h('label', { class: 'bw-row bw-sub' }, sc.onlyNotes, 'Only scenes that are still developer notes'),
+        sc.made.el, h('label', { class: 'bw-row bw-sub' }, sc.onlyNotes, 'Only scenes that are still developer notes'),
         sc.list, sc.info, sc.guide, field('Writing style', sc.style), field('Brief', sc.brief), planBox, sc.eventBox, sc.buildBox,
         sc.linesBox, sc.branchBox, sc.newBox,
         sc.thinkRow,
@@ -696,7 +755,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     const sceneWork = h('div', { class: 'bw-col', style: 'display:flex;flex-direction:column;gap:10px;flex:1;min-height:0' },
         h('div', { class: 'bw-toolbar' }, h('div', { class: 'bw-seg' }, sc.viewDraft, sc.viewOrig), h('div', { class: 'bw-seg' }, sc.modeEdit, sc.modePreview), sc.aids ? sc.insertBtn : null, sc.copy, sc.notesBtn, h('span', { class: 'sep' }), YT ? sc.storyBtn : null,
             sc.check, sc.save, sc.apply, hosted ? null : h('button', { class: 'bw-btn', onclick: () => call('/api/open-folder', { which: 'scenes' }) }, 'Open folder')),
-        sc.title, sc.kept, sc.age,
+        h('div', { class: 'bw-row' }, h('div', { class: 'grow' }, sc.title), sc.madeBox), sc.kept, sc.age,
         h('div', { class: 'bw-scrow' }, h('div', { class: 'bw-sccol' }, sc.aids?.strip, sc.aids?.insertPanel, sc.editor, sc.preview, sc.aids?.status), sc.story),
         sc.problems, sc.log);
 
@@ -721,10 +780,12 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         if (!f) return;
         for (const n of f.nodes) {
             if (sc.onlyNotes.checked && n.state !== 'notes' && !n.draft) continue;
+            const by = n.state === 'empty' ? '' : madeOf('scenes', n.title);
+            if (sc.made.value && by !== sc.made.value) continue;
             const item = h('div', { class: 'bw-item' + (n.title === state.scene.title ? ' on' : ''), onclick: () => openScene(n.title) },
                 h('span', { class: 'id', text: n.title }), h('span', { class: 'nm grow', text: n.name }),
                 !n.draft ? null : n.old ? h('span', { class: 'bw-badge draft old', text: n.old === 'maybe' ? 'old draft?' : 'old draft', title: n.old === 'maybe' ? 'The project\u2019s version may be newer than this draft' : 'The project\u2019s version is newer than this draft' }) : h('span', { class: 'bw-badge draft', text: 'draft' }),
-                h('span', { class: `bw-badge ${n.state}`, text: n.state === 'notes' ? 'dev notes' : n.state }));
+                h('span', { class: `bw-badge ${n.state}`, text: n.state === 'notes' ? 'dev notes' : n.state }), madeBadge(by));
             sc.list.append(item);
         }
     }
@@ -1036,6 +1097,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             loadKit();
             store('sc.title', title);
             fillSceneNodes();
+            drawSceneMade();
             const listed = state.catalog.scenes.flatMap(c => c.files).flatMap(f => f.nodes).find(n => n.title === title);
             if (listed && d.draft && d.age && (listed.old || '') !== (['newer', 'maybe'].includes(d.age.state) ? d.age.state : '')) refreshCatalog();
         } catch (e) { logTo(sc.log, 'Error: ' + e.message); }
@@ -1744,6 +1806,10 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     pa.country = h('select', { onchange: () => { store('pa.country', pa.country.value); fillLeaders(); } });
     pa.leader = h('select', { onchange: () => { store('pa.leader', pa.leader.value); refreshTree(); } });
     pa.tree = h('div', { class: 'bw-tree' });
+    pa.made = madeFilter('pa.made', 'Writing', () => { if (pa.paths) drawTree(pa.paths); });
+    // A path's own words (its name and description) and its scene: AI while either is
+    const pathMade = p => madeBoth(madeOf('paths', p.id), p.scene ? madeOf('scenes', p.scene) : '');
+    const pathMadeWhy = p => p.scene ? `Path text: ${MADE_WORDS[madeOf('paths', p.id)]}. Scene: ${MADE_WORDS[madeOf('scenes', p.scene)]}` : '';
     pa.brief = h('textarea', { rows: 5, placeholder: 'What the new branch is about: the situation, the choices, where it leads, what it should set up for later events.' });
     pa.count = h('input', { type: 'number', min: '1', max: '8', value: store('pa.count') || '3' });
     pa.count.addEventListener('change', () => store('pa.count', pa.count.value));
@@ -1760,7 +1826,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         editItems(ids, 'paths');
     } }, 'Edit this tree');
     const pathsSide = h('div', { class: 'bw-col' },
-        field('Country', pa.country), field('Leader', pa.leader),
+        field('Country', pa.country), field('Leader', pa.leader), pa.made.el,
         h('div', { class: 'bw-field' }, h('div', { class: 'bw-row' }, h('div', { class: 'bw-label grow', text: 'Tree (drafts in gold; click a path to edit it, its dot to write its scene)' }), pa.editTree), pa.tree),
         ...(hosted ? [] : [field('Brief', pa.brief),
             h('div', { class: 'bw-row' }, h('div', { class: 'grow' }, field('How many paths', pa.count)), h('div', { style: 'width:90px' }, field('Temp.', pa.temp))),
@@ -1804,9 +1870,10 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             const [x, y] = pos[p.id];
             const st = p.scene_draft ? 'draft' : p.scene_state;
             const dot = p.scene ? h('button', { class: 'bw-scdot ' + st, title: `Write its scene (${{ draft: 'a draft is saved', notes: 'still developer notes', written: 'written', empty: 'empty' }[st] || st})`, onclick: e => { e.stopPropagation(); gotoScene(p.scene); } }) : null;
-            grid.append(h('div', { class: 'bw-node' + (p.draft ? ' draft' : '') + (p.id === pa.mark ? ' mark' : ''), style: `left:${x}px;top:${y}px`, title: `${p.id} (${p.x}, ${p.y}) ${p.date}${p.draft ? '\nin draft ' + p.draft : ''}`,
+            const by = pathMade(p);
+            grid.append(h('div', { class: 'bw-node' + (p.draft ? ' draft' : '') + (p.id === pa.mark ? ' mark' : '') + (pa.made.value && by !== pa.made.value ? ' dim' : ''), style: `left:${x}px;top:${y}px`, title: `${p.id} (${p.x}, ${p.y}) ${p.date}${p.draft ? '\nin draft ' + p.draft : ''}`,
                 onclick: () => p.draft ? openDraftAt(p.draft, p.id) : openItem(p.id) },
-                dot, h('div', { text: p.name || p.id }), h('div', { class: 'd', text: `${p.x},${p.y} \u00b7 ${p.date}` })));
+                dot, h('div', { text: p.name || p.id }), h('div', { class: 'd' }, madeBadge(by, pathMadeWhy(p)), by ? ' ' : '', `${p.x},${p.y} \u00b7 ${p.date}`)));
         }
         pa.tree.append(grid);
         if (pa.mark) { grid.querySelector('.mark')?.scrollIntoView({ block: 'nearest', inline: 'center' }); pa.mark = null; }
@@ -2226,6 +2293,14 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             : `A new ${kind} in ${state.content.name || 'this draft'}.`;
     }
 
+    // Human Made: an event's text; a path's text, and its scene when it has one
+    function madeTicks(m) {
+        if (m.kind === 'EVENT') return madeTick('events', m.id, { log: ct.log });
+        if (m.kind !== 'PATH') return null;
+        const scene = state.catalog.scenes.some(c => c.files.some(f => f.nodes.some(n => n.title === m.id && n.state !== 'empty')));
+        return h('div', { class: 'bw-row', style: 'gap:18px' }, madeTick('paths', m.id, { label: scene ? 'Path text Human Made' : 'Human Made', log: ct.log }),
+            scene ? madeTick('scenes', m.id, { label: 'Scene Human Made', log: ct.log }) : null);
+    }
     function formHead(m) {
         const cur = ct.cur;
         ct.where = h('div', { class: 'bw-sub', text: whereText(cur) });
@@ -2236,7 +2311,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         const what = { EVENT: 'Event', PATH: 'Path', DECISION: 'Decision' }[m.kind];
         return h('div', { class: 'bw-formhead' },
             h('div', { class: 'bw-row' }, h('b', { class: 'grow', text: `${what} ${m.id}` }), ct.headBtns),
-            ct.where, ct.headNote);
+            ct.where, madeTicks(m), ct.headNote);
     }
 
     function renderForm() {
@@ -2395,6 +2470,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     const ev = {};
     ev.country = h('select', { onchange: () => { store('ev.country', ev.country.value); fillCountryLists(ev); } });
     ev.list = h('div', { class: 'bw-list', style: 'max-height:26vh' });
+    ev.made = madeFilter('ev.made', 'Writing', () => drawEventList());
     ev.brief = h('textarea', { rows: 5, placeholder: 'What happens: who, where, when, what the player must decide, and what it should lead to.' });
     ev.count = h('input', { type: 'number', min: '1', max: '5', value: store('ev.count') || '2' });
     ev.count.addEventListener('change', () => store('ev.count', ev.count.value));
@@ -2405,7 +2481,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     allGen.push(ev.g);
     ev.rw = rewriteButton(ev);
     const eventsSide = h('div', { class: 'bw-col' },
-        field('Country', ev.country),
+        field('Country', ev.country), ev.made.el,
         h('div', { class: 'bw-field' }, h('div', { class: 'bw-label', text: 'Existing events (click one to edit it)' }), ev.list),
         ...(hosted ? [] : [field('Brief', ev.brief),
             h('div', { class: 'bw-row' }, h('div', { class: 'grow' }, field('How many events', ev.count)), h('div', { style: 'width:90px' }, field('Temp.', ev.temp))),
@@ -2419,12 +2495,18 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         side.list.replaceChildren(h('div', { class: 'bw-sub', style: 'padding:6px', text: 'Loading…' }));
         try {
             const r = await call(`/api/country?iso=${encodeURIComponent(iso)}`);
-            const items = side === ev ? r.events : r.decisions;
-            side.list.replaceChildren(...(items.length ? items.map(it => h('div', { class: 'bw-item', onclick: () => side === ev ? openItem(it.id) : showItem(it.id) },
-                h('span', { class: 'id', text: it.id }), h('span', { class: 'nm grow', text: it.title }),
-                it.date ? h('span', { class: 'bw-badge', text: it.date }) : null, it.super ? h('span', { class: 'bw-badge', text: 'super' }) : null))
-                : [h('div', { class: 'bw-sub', style: 'padding:6px', text: 'None yet.' })]));
-        } catch (e) { side.list.replaceChildren(h('div', { class: 'bw-sub', text: e.message })); }
+            side.items = side === ev ? r.events : r.decisions;
+            drawEventList(side);
+        } catch (e) { side.items = null; side.list.replaceChildren(h('div', { class: 'bw-sub', text: e.message })); }
+    }
+    function drawEventList(side = ev) {
+        if (!side.items) return;
+        const items = side.items.filter(it => !side.made?.value || madeOf('events', it.id) === side.made.value);
+        side.list.replaceChildren(...(items.length ? items.map(it => h('div', { class: 'bw-item', onclick: () => side === ev ? openItem(it.id) : showItem(it.id) },
+            h('span', { class: 'id', text: it.id }), h('span', { class: 'nm grow', text: it.title }),
+            it.date ? h('span', { class: 'bw-badge', text: it.date }) : null, it.super ? h('span', { class: 'bw-badge', text: 'super' }) : null,
+            side === ev ? madeBadge(madeOf('events', it.id)) : null))
+            : [h('div', { class: 'bw-sub', style: 'padding:6px', text: side.items.length ? 'Nothing matches.' : 'None yet.' })]));
     }
 
     // =============================== CHARACTERS (Dec 2026) =================================
@@ -2467,11 +2549,14 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     chr.prio = h('select', { onchange: () => { store('chr.prio', chr.prio.value); drawCharList(); } });
     options(chr.prio, LEVEL_FILTER, store('chr.prio') || '');
     chr.prioField = field('Portrait', chr.prio);
+    chr.made = madeFilter('chr.made', 'Pictures', () => drawCharList(), [['', 'AI and Human Made'], ['icon-ai', 'Portrait: AI'], ['icon-human', 'Portrait: Human Made'], ['flag-ai', 'Flag: AI'], ['flag-human', 'Flag: Human Made']]);
+    const charMade = c => madeBoth(madeOf('images', c.icon), madeOf('images', c.flag));
+    const charMadeWhy = c => [['Portrait', c.icon], ['Flag', c.flag]].filter(([, f]) => madeOf('images', f)).map(([l, f]) => `${l}: ${MADE_WORDS[madeOf('images', f)]}`).join('. ');
     chr.search = h('input', { type: 'search', placeholder: 'Name, asset or ideology…', oninput: () => drawCharList() });
     chr.count = h('div', { class: 'bw-sub' });
     chr.listEl = h('div', { class: 'bw-list', style: 'max-height:58vh' });
     const charsSide = h('div', { class: 'bw-col' },
-        field('Country', chr.country), field('Show', chr.kind), chr.prioField, field('Search', chr.search), chr.count, chr.listEl,
+        field('Country', chr.country), field('Show', chr.kind), chr.prioField, chr.made.el, field('Search', chr.search), chr.count, chr.listEl,
         h('div', { class: 'bw-row' }, h('button', { class: 'bw-btn primary', onclick: () => newCharacter() }, 'New character'),
             h('button', { class: 'bw-btn', title: 'Read the character assets again', onclick: () => loadCharacters(true) }, 'Reload')));
     chr.work = h('div', { class: 'bw-form' });
@@ -2498,11 +2583,12 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     }
 
     function drawCharList() {
-        const iso = chr.country.value, kind = chr.kind.value, prio = chr.prio.value;
+        const iso = chr.country.value, kind = chr.kind.value, prio = chr.prio.value, [pic, picBy] = chr.made.value.split('-');
         const words = chr.search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
         const hits = chr.list.filter(c => (!iso || c.iso === iso || c.folder === iso || c.iso.split('_')[0] === iso)
             && (kind === 'all' || (kind === 'filler' ? c.filler : (kind === 'leaders') === c.leader))
             && (!prio || (c.level?.level && prio.includes(c.level.level)))
+            && (!pic || madeOf('images', c[pic]) === picBy)
             && words.every(w => `${c.name} ${c.asset} ${c.ideology_name}`.toLowerCase().includes(w)))
             .sort((a, b) => (prio ? a.level.level - b.level.level : 0) || a.name.localeCompare(b.name));
         chr.count.textContent = `${hits.length} of ${chr.list.length} characters`;
@@ -2511,7 +2597,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             c.icon && !c.icon.startsWith('?') ? h('img', { src: artUrl(c.icon), loading: 'lazy', alt: '' }) : h('span', { class: 'bw-noimg' }),
             h('span', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'n1' }, c.name, realMark(c.real)),
                 h('div', { class: 'nm', text: [c.asset, c.ideology_name].filter(Boolean).join(' · ') })),
-            levelBadge(c.level),
+            levelBadge(c.level), madeBadge(charMade(c), charMadeWhy(c)),
             c.pulp ? h('span', { class: 'bw-badge', title: 'Only in pulp mode', text: 'pulp' }) : null,
             c.leader ? null : h('span', { class: 'bw-badge', text: 'not a leader' }))));
         if (hits.length > shown.length) chr.listEl.append(h('div', { class: 'bw-sub', style: 'padding:8px', text: `…and ${hits.length - shown.length} more: pick a country or search.` }));
@@ -2791,10 +2877,11 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             const btns = h('div', { class: 'bw-row' },
                 h('button', { class: 'bw-btn small', onclick: () => openPick() }, compact ? 'Flag…' : 'Change…'),
                 allowNone && rel ? h('button', { class: 'bw-btn small', onclick: () => { obj[key] = ''; onChange?.(); draw(); } }, 'None') : null);
-            if (compact) return box.replaceChildren(h('div', { class: 'bw-row' }, img, btns));
+            const tick = madeTick('images', rel, { log: state.tab === 'countries' ? co.log : chr.log });
+            if (compact) return box.replaceChildren(h('div', { class: 'bw-row' }, img, btns, tick));
             box.replaceChildren(h('label', { text: label }),
                 h('div', { class: 'bw-row', style: 'align-items:flex-end' }, img,
-                    h('div', { class: 'bw-col', style: 'gap:4px' }, rel ? h('code', { class: 'bw-sub', text: rel.split('/').pop() }) : null, btns)));
+                    h('div', { class: 'bw-col', style: 'gap:4px' }, rel ? h('code', { class: 'bw-sub', text: rel.split('/').pop() }) : null, tick, btns)));
         };
         const openPick = async () => {
             try {
@@ -2859,11 +2946,12 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     const UNI_KEYS = ['whole', 'iso', 'unifiers', 'wars', 'unified_flag', 'priority', 'capital', 'default_name', 'default_flag', 'use_leader_names', 'governments', 'ideologies', 'notes'];
     co.show = h('select', { onchange: () => { store('co.show', co.show.value); drawCountryList(); } });
     options(co.show, [['all', 'All countries'], ['playable', 'Playable countries'], ['closed', 'Not playable'], ['unified', 'Unified Names']], store('co.show') || 'all');
+    co.made = madeFilter('co.made', 'Flag', () => drawCountryList());
     co.search = h('input', { type: 'search', placeholder: 'Name, ISO or leader…', oninput: () => drawCountryList() });
     co.count = h('div', { class: 'bw-sub' });
     co.listEl = h('div', { class: 'bw-list', style: 'max-height:58vh' });
     const countriesSide = h('div', { class: 'bw-col' },
-        field('Show', co.show), field('Search', co.search), co.count, co.listEl,
+        field('Show', co.show), co.made.el, field('Search', co.search), co.count, co.listEl,
         h('div', { class: 'bw-row' },
             h('button', { class: 'bw-btn', title: 'A new Resources/UnifiedNames asset: the name a whole country takes once one of its parts unifies it', onclick: () => newUnified(co.cur ? { unifiers: [co.cur.iso] } : {}) }, 'New Unified Names'),
             h('button', { class: 'bw-btn', title: 'Read the country assets again', onclick: () => loadCountries(true) }, 'Reload')));
@@ -2909,6 +2997,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
     function drawCountryList() {
         const words = co.search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
         const none = h('div', { class: 'bw-sub', style: 'padding:8px', text: 'Nothing matches.' });
+        co.made.el.style.display = made.on && co.show.value !== 'unified' ? '' : 'none';
         if (co.show.value === 'unified') {
             const hits = co.unified.filter(u => words.every(w => `${u.id} ${u.whole} ${u.iso} ${u.unifiers.join(' ')} ${u.default_name}`.toLowerCase().includes(w)));
             co.count.textContent = `${hits.length} of ${co.unified.length} Unified Names assets`;
@@ -2920,6 +3009,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         }
         const show = co.show.value;
         const hits = co.list.filter(c => (show === 'all' || (show === 'playable') === c.playable)
+            && (!co.made.value || madeOf('images', countryFlag(c)) === co.made.value)
             && words.every(w => `${c.name} ${c.iso} ${charByKey(c.starting_leader)?.name || ''} ${c.yarn_tag}`.toLowerCase().includes(w)))
             .sort(byName);
         co.count.textContent = `${hits.length} of ${co.list.length} countries`;
@@ -2927,6 +3017,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             flagImg(countryFlag(c)),
             h('span', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'n1', text: c.name }),
                 h('div', { class: 'nm', text: [c.iso, charByKey(c.starting_leader)?.name].filter(Boolean).join(' · ') })),
+            madeBadge(madeOf('images', countryFlag(c)), 'Its flag'),
             c.playable ? null : h('span', { class: 'bw-badge', title: 'The player can’t pick it', text: 'not playable' }))) : [none]));
     }
 
@@ -2973,7 +3064,8 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
         const state_ = h('span', { class: 'bw-sub bw-unsaved' });
         const saveBtn = h('button', { class: 'bw-btn primary', onclick: () => saveCountry() }, 'Save');
         const flagBox = h('span');
-        const drawFlag = () => flagBox.replaceChildren(flagImg(countryFlag(c), 'bw-coflag big'));
+        const flagTick = h('span');
+        const drawFlag = () => { flagBox.replaceChildren(flagImg(countryFlag(c), 'bw-coflag big')); flagTick.replaceChildren(madeTick('images', countryFlag(c), { label: 'Flag Human Made', log: co.log }) || ''); };
         const changed = () => { const d = coDirty(); saveBtn.disabled = !d; state_.textContent = d ? '● unsaved changes' : ''; };
         const inp = (key, attrs = {}) => {
             const el = h('input', { type: 'text', ...attrs, value: c[key] ?? '' });
@@ -3037,7 +3129,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
 
         co.work.replaceChildren(
             h('div', { class: 'bw-formhead' },
-                h('div', { class: 'bw-row' }, flagBox, h('b', { class: 'grow', text: `${co.saved.name || c.iso} (${c.iso})` }), state_,
+                h('div', { class: 'bw-row' }, flagBox, h('b', { class: 'grow', text: `${co.saved.name || c.iso} (${c.iso})` }), flagTick, state_,
                     h('button', { class: 'bw-btn small', title: 'Undo the unsaved changes', onclick: () => { co.cur = { ...co.saved }; renderCountryForm(); } }, 'Revert'), saveBtn),
                 h('div', { class: 'bw-sub', text: `${c.file} · its flag is the starting leader’s (Characters tab), else Art/CountryFlags/Flag_${c.iso}.png` })),
             h('div', { class: 'bw-grid top' },
@@ -3491,6 +3583,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('li', {}, h('b', { text: 'Paths, Events' }), ': New makes a draft (in WriterDrafts/Content); write items in the format below, or click an existing path or event to change it in a form. Check, then Save. Cole turns drafts into game content with Export in his writer after merging. An event\u2019s ', h('b', { text: 'World news' }), ' box shows the player a headline when another country gets it.'),
             h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting and restored leader, Yarn tag and whether it\u2019s playable; its leaders and other characters (click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), '); and its ', h('b', { text: 'Unified Names' }), ' (the name a whole country takes once one of its parts unifies it; an event does it with ', h('code', { text: 'unify country ISO NAMES' }), '). ', h('b', { text: 'Add all … leaders' }), ' there makes a line for every leader of one tag.'),
             h('li', {}, h('b', { text: 'Characters' }), ': every leader and other character: name, country, ideology, texts, portrait and flag, and where they\u2019re used (pictures are picked from the game\u2019s; new pictures are made on Cole\u2019s PC).'),
+            h('li', {}, h('b', { text: 'AI and Human Made' }), ': every picture, scene, path and event has an AI badge until you tick Human Made on it. The mark on a picture counts wherever the picture is used. Each list has a filter for the two.'),
             h('li', {}, 'If a save fails (no connection, say), the top bar says so and offers ', h('b', { text: 'Retry saving' }), '; don\u2019t close the page until it has. ', h('b', { text: '\u22ef > Bring in main\u2019s latest changes' }), ' updates your branch with what Cole has added since.'))];
     const helpWork = h('div', { class: 'bw-help', style: 'max-width:900px' },
         ...(hosted ? hostedHelp() : [h('h3', { text: 'How it fits together' }),
@@ -3500,6 +3593,7 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             EA ? h('li', {}, h('b', { text: 'Event audit' }), ': every event in the game, sorted by what it does and who ever gets the pop-up. Filter the list, mark events (Keep, Rewrite, Make it a headline, Cut, Not sure) with a note, and open one for editing. Marks change nothing in the game: they\u2019re your own list, in WriterDrafts/event_review.json.') : null,
             h('li', {}, h('b', { text: 'Countries' }), ': a country\u2019s name, starting leader, Yarn tag and whether the player can pick it, written straight into Resources/Countries/<ISO>.asset (backed up first). Its leaders and other characters are listed there: click one, or ', h('b', { text: '+ New leader' }), ' / ', h('b', { text: '+ New non-leader' }), ', to open the Character Editor in the same tab. ', h('b', { text: 'Unified Names' }), ' are the names a whole country takes once one of its parts unifies it (Russia, the US): who can unify it, the wars and flag that mean it has, and a name and flag per leader or ideology. ', h('b', { text: 'Add all … leaders' }), ' makes a line for every leader of the country’s own tag or one of its unifiers’; each starts with the name that leader already gives the country. An event unifies one with ', h('code', { text: 'unify country ISO NAMES' }), '.'),
             h('li', {}, h('b', { text: 'Export' }), ': ', h('b', { text: 'Publish to Unity' }), ' turns all ticked drafts into the project\u2019s own pipeline and runs BloodandSoil > Build Country Content (in the open editor, or in batch mode with Unity closed). ', h('b', { text: 'Export only' }), ' leaves the build to you. The build creates only assets that don\u2019t exist yet, so to rebuild one from a changed draft, delete its asset first.'),
+            h('li', {}, h('b', { text: 'AI and Human Made' }), ': every picture, scene, path and event has an AI badge until you tick Human Made on it. The mark on a picture counts wherever the picture is used. Each list has a filter for the two.'),
             h('li', {}, 'New path scenes come out as developer notes; write them properly in Scenes afterwards.'),
             h('li', {}, h('b', { text: 'Images' }), ': portraits, flags and event pictures, drawn by ComfyUI (Z-Image Turbo, the Portrait - New Person workflow\u2019s model) at the game\u2019s sizes: portraits 156\u00d7210 with the background removed, flags 350 wide (3:2 = 350\u00d7233; 5:3, 19:12 and 2:1 too), events 750\u00d7240. Pick a leader or event (the list starts with the ones that need art: placeholder portraits, events without a picture, and leaders who fly the same flag as their nation), write a direction or press ', h('b', { text: 'Write prompt with AI' }), ' (the chat model describes the person, flag or moment: the image model doesn\u2019t know names), then ', h('b', { text: 'Draw' }), '. Pictures are kept in LocalAI\\ComfyUI Output\\Blood and Soil. ', h('b', { text: 'Put in the game' }), ' saves the game-size version under Assets/Resources/Art and sets the leader\u2019s portrait or flag, or the event\u2019s picture, to it (both backed up to WriterDrafts/.history first).'),
             h('li', {}, h('b', { text: 'Use a picture the game has…' }), ' (events): points the event at a picture already in the game, another event’s or super event’s, instead of drawing one. Filter by file name or by an event that uses it. Only the event changes; the other events keep the picture, and a picture drawn for this event later is saved under its own name, so it never replaces the shared one.'),
@@ -3695,7 +3789,8 @@ Option: Send the gendarmes.
     im.prio = h('select', { onchange: () => { store('im.prio', im.prio.value); loadImTargets(); } });
     options(im.prio, LEVEL_FILTER, store('im.prio') || '');
     im.prioField = field('Portrait', im.prio);
-    const imagesSide = h('div', { class: 'bw-col' }, im.kindRow, field('Country', im.country), im.prioField,
+    im.made = madeFilter('im.made', 'Made by', () => loadImTargets());
+    const imagesSide = h('div', { class: 'bw-col' }, im.kindRow, field('Country', im.country), im.prioField, im.made.el,
         h('label', { class: 'bw-row bw-sub' }, im.needs, 'Only ones that still need art'), im.superRow, im.whoRow, im.search, im.count, im.list);
 
     im.title = h('div', { style: 'font-size:16px;font-weight:600', text: 'Pick a leader or event on the left.' });
@@ -4047,17 +4142,19 @@ Option: Send the gendarmes.
         const seq = im.listSeq = (im.listSeq || 0) + 1;      // only the latest request's answer is shown
         im.list.replaceChildren(h('div', { class: 'bw-sub', style: 'padding:8px', text: 'Reading the project’s pictures (the first time can take a few seconds)…' }));
         try {
+            const by = im.made.value, needs = im.needs.checked && !by;      // one that still needs art has no picture anybody made
+            im.needs.disabled = !!by;
             const supers = im.kind !== 'event' ? '' : im.onlySuper.checked ? 'only' : im.noSuper.checked ? 'hide' : '';
             const who = im.kind !== 'portrait' ? '' : im.onlyLeaders.checked ? 'leaders' : im.onlyOthers.checked ? 'others' : '';
-            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: im.needs.checked ? '1' : '0', q: im.search.value, super: supers, who, prio: im.kind === 'portrait' ? im.prio.value : '' }));
+            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: needs ? '1' : '0', q: im.search.value, super: supers, who, prio: im.kind === 'portrait' && !by ? im.prio.value : '', made: by }));
             if (seq !== im.listSeq) return;
             const what = { portrait: who === 'leaders' ? 'leaders' : who === 'others' ? 'non-leader characters' : 'characters', flag: 'flags (leaders’ and unified countries’)',
                 event: supers === 'only' ? 'super events' : supers === 'hide' ? 'events (no super events)' : 'events' }[im.kind];
-            im.count.textContent = `${r.total} ${what}${im.needs.checked ? ' that need art' : ''}${r.total > r.targets.length ? ` (first ${r.targets.length} shown; pick a country or search)` : ''}`;
+            im.count.textContent = `${r.total} ${what}${needs ? ' that need art' : by ? `, ${MADE_WORDS[by]}` : ''}${r.total > r.targets.length ? ` (first ${r.targets.length} shown; pick a country or search)` : ''}`;
             im.list.replaceChildren(...r.targets.map(t => h('div', { class: 'bw-item' + (t.key === im.target ? ' on' : ''), title: t.sub, onclick: () => openImTarget(t.key) },
                 h('span', { class: 'nm grow', style: 'color:var(--text)' }, t.name, realMark(t.real)),
                 t.non_leader ? h('span', { class: 'bw-badge', text: 'not a leader' }) : null,
-                t.level?.level ? levelBadge(t.level) : t.badge ? h('span', { class: 'bw-badge' + (t.need ? ' draft' : ''), text: t.badge }) : h('span', { class: 'bw-badge written', text: 'has art' }))));
+                t.level?.level ? levelBadge(t.level) : t.badge ? h('span', { class: 'bw-badge' + (t.need ? ' draft' : ''), text: t.badge }) : h('span', { class: 'bw-badge written', text: 'has art' }), madeBadge(madeOf('images', t.current)))));
             if (!r.targets.length) im.list.replaceChildren(h('div', { class: 'bw-sub', style: 'padding:8px', text: 'Nothing here.' }));
         } catch (e) {
             if (seq === im.listSeq) im.list.replaceChildren(h('div', { class: 'bw-sub bw-bad', style: 'padding:8px', text: e.message }));
@@ -4093,7 +4190,8 @@ Option: Send the gendarmes.
         const cur = i.current && i.current_exists
             ? h('img', { src: `${baseUrl}/api/images/current?` + imQ({ file: i.current }), alt: i.current, class: 'bw-checker' })
             : null;
-        im.current.replaceChildren(h('div', { class: 'bw-sub', style: 'text-align:right' }, 'In the game now: ', h('code', { text: i.current ? i.current.split('/').pop() : 'none' })), cur || '');
+        im.current.replaceChildren(h('div', { class: 'bw-sub', style: 'text-align:right' }, 'In the game now: ', h('code', { text: i.current ? i.current.split('/').pop() : 'none' })), cur || '',
+            i.current_exists ? madeTick('images', i.current, { log: im.log }) || '' : '');
         const bits = [];
         if (i.kind === 'portrait' && REAL_MARKS[i.real?.is]) bits.push(h('div', {}, realMark(i.real), ' ', h('b', { text: i.real.is === 'fictional' ? 'Not a real person: ' : 'Maybe not a real person: ' }),
             (i.real.is === 'fictional' ? 'there are no photos of them to look up, so describe how they look in the Direction.' : 'not sure they existed.')
@@ -4506,7 +4604,7 @@ Option: Send the gendarmes.
     }
 
     // =============================== EVENT AUDIT (Dec 2026) =================================
-    const audit = EA && !hosted ? EA.createAudit({ h, call, store, editEvent: id => editItems([id], 'events') }) : null;
+    const audit = EA && !hosted ? EA.createAudit({ h, call, store, editEvent: id => editItems([id], 'events'), madeOf: id => madeOf('events', id), madeBadge, madeTick }) : null;
 
     // =============================== tabs and start-up =====================================
     const sides = { scenes: sceneSide, paths: pathsSide, events: eventsSide, audit: audit?.side, countries: countriesSide, characters: charsSide, images: imagesSide, export: exportSide, help: h('div', { class: 'bw-sub', text: 'The workflow, the draft format and where files go.' }) };
@@ -4640,7 +4738,7 @@ Option: Send the gendarmes.
         root.replaceChildren(shell);
         if (!hosted) await pollStatus();
         try {
-            state.catalog = await call('/api/catalog');
+            [state.catalog] = await Promise.all([call('/api/catalog'), loadMade()]);
         } catch (e) {
             root.replaceChildren(h('div', { class: 'bw-offline' }, h('strong', { text: 'Could not read the project' }), h('div', { class: 'bw-sub', text: e.message })));
             return;

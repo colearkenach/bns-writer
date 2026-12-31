@@ -28,6 +28,7 @@ import event_audit as EA  # noqa: E402
 import image_gen as IG  # noqa: E402
 from bns_writer import SKIP_MARK, Workspace, generate, load_config, make_plan  # noqa: E402
 import guide as GD  # noqa: E402
+import human_made as HM  # noqa: E402
 import portrait_need as PN  # noqa: E402
 import scene_links as SL  # noqa: E402
 from llm_client import Cancelled, KoboldClient, KoboldError  # noqa: E402
@@ -181,6 +182,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self._char(ws, q.get("key", "")))
             if path == "/api/character/uses":      # the scenes, events, paths, menus... that name them
                 return self._json(CU.uses(APP.fresh(), q.get("key", "")))
+            if path == "/api/made":                # what is ticked Human Made; the rest is AI
+                return self._json(HM.marks(APP.ws))
             if path == "/api/countries":
                 return self._countries()
             if path == "/api/country/info":
@@ -254,6 +257,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._unified_save(body)
             if path == "/api/unified/new":
                 return self._unified_new(body)
+            if path == "/api/made":
+                # Human Made or AI (WriterDrafts/human_made.json): a picture, scene, path or event.
+                return self._json(HM.set_mark(APP.ws, str(body.get("kind") or ""), str(body.get("key") or ""), body.get("human") is True))
             if path == "/api/audit/mark":
                 ids = [str(i) for i in body.get("ids") or []]
                 return self._json({"marks": EA.set_marks(APP.ws, ids, body.get("mark"), body.get("note"))})
@@ -629,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
             APP.fresh()
             return self._json(IG.targets(APP, kind, q.get("iso", ""), q.get("needs") == "1", q.get("q", ""),
                                          q.get("super", ""), q.get("who", ""), q.get("has_art") == "1",
-                                         "".join(c for c in q.get("prio", "") if c in "1234")))
+                                         "".join(c for c in q.get("prio", "") if c in "1234"), q.get("made", "")))
         if what == "target":
             APP.fresh()
             return self._json({"info": IG.target_info(APP, kind, target)})

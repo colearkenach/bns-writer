@@ -542,13 +542,14 @@ def character(app, key: str) -> dict | None:
 
 
 def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", supers: str = "", who: str = "",
-            has_art: bool = False, prio: str = "") -> dict:
+            has_art: bool = False, prio: str = "", made: str = "") -> dict:
     """Leaders (portraits, flags) or events to draw for, with what they use now and whether they need art.
     supers (events): "only" = super events only, "hide" = no super events. who (portraits): "leaders" = leaders only,
     "others" = only the characters that aren't leaders. has_art: only the ones with a picture in the game (not a
     placeholder), all of them: the Game portrait... pickers. (They used to take the first 800 of all, which are the
     ones that need art first, and in Dec 2026 more than 800 portraits did: the pickers were empty.)
-    prio (portraits): only the characters without a portrait at these levels, e.g. "1" or "12" (portrait_need.py)."""
+    prio (portraits): only the characters without a portrait at these levels, e.g. "1" or "12" (portrait_need.py).
+    made: "human" = only pictures ticked Human Made, "ai" = only the others (human_made.py). Neither has placeholders."""
     ix = app.ws.ix
     art = app.images.art.fresh()
     rep_leaders, rep_events = app.images.reports()
@@ -628,6 +629,11 @@ def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", sup
                                                                       + (f" \u00b7 {cname}" if cname else ""),
                         "need": need, "badge": "needs a picture" if need else ("" if shown else "never shown"),
                         "current": cur, "priority": row.get("Priority", ""), "super": e["super"]})
+    if made in ("ai", "human"):
+        import human_made as HM
+        human = HM.images(app.ws)
+        out = [t for t in out if t["current"] and not t["current"].startswith("?") and not Path(t["current"]).name.startswith("ZZ_")
+               and (t["current"] in human) == (made == "human")]
     out.sort(key=lambda t: (not t["need"], (t.get("level") or {}).get("level", 9), t["priority"] or "9", t["key"].lower()))
     total = len(out)
     return {"targets": out if has_art else out[:800], "total": total, "kind": kind}
@@ -2745,6 +2751,11 @@ def put_in_game(app, body: dict) -> dict:
     if b:
         backups.append(b)
     imgs.art.invalidate()
+    import human_made as HM
+    try:
+        HM.set_mark(ws, "images", rel, False)      # a drawn picture is AI, whatever the file held before
+    except ValueError:
+        pass                                       # the marks file can't be read: the picture is in all the same
     # 3. Unity: an open editor with the bridge imports these two files now; otherwise Unity imports them when it next
     # gets focus / opens
     unity = _refresh_unity(ws, [f"Assets/Resources/{rel}", asset.relative_to(Path(ws.repo)).as_posix()])

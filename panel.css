@@ -365,3 +365,11 @@ select.ea-auto { width: auto; }
   .ea-panes.open .ea-view { display: flex; }
   .ea-back { display: block; }
 }
+
+/* AI or Human Made (Dec 2026) */
+.bw-badge.made-ai { color: #ffb3a7; border-color: #7a3a33; }
+.bw-badge.made-human { color: var(--ok); border-color: #3f5e3f; }
+.bw-node .bw-badge { font-size: 9px; padding: 0 4px; }
+.bw-node.dim { opacity: .25; }
+.bw-made { flex: none; cursor: pointer; }
+.bw-pickitem .bw-badge { overflow: visible; }

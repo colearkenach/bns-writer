@@ -14,7 +14,7 @@ const RES_FOLDERS = ['Paths', 'Events', 'Decisions', 'Wars', 'Characters', 'Fact
 const SKIP = new Set(['Assets/Resources/Story/YarnOptionIndex.asset']);     // 1.9 MB the writer never reads
 // Requests that change files: after each one, what it wrote is committed.
 const MUTATING = new Set(['/api/save', '/api/apply-scene', '/api/character/save', '/api/character/new', '/api/country/save',
-    '/api/unified/save', '/api/unified/new', '/api/edit-draft', '/api/draft/rename', '/api/draft/export-flag', '/api/draft/delete']);
+    '/api/unified/save', '/api/unified/new', '/api/edit-draft', '/api/draft/rename', '/api/draft/export-flag', '/api/draft/delete', '/api/made']);
 
 let cfg = null;          // { owner, repo, base, api, token, dryRun, version }
 let me = null;           // { login, canPush }
@@ -171,7 +171,7 @@ async function listFiles(commitSha) {
     const wd = child(root, 'WriterDrafts');
     if (wd) jobs.push(tree(wd.sha, true).then(es => {
         for (const x of es) {
-            if (x.type === 'blob' && (/^Content\/[^/]+\.txt$/i.test(x.path) || /^Scenes\/.+\.yarn$/i.test(x.path))) add(`WriterDrafts/${x.path}`, x);
+            if (x.type === 'blob' && (x.path === 'human_made.json' || /^Content\/[^/]+\.txt$/i.test(x.path) || /^Scenes\/.+\.yarn$/i.test(x.path))) add(`WriterDrafts/${x.path}`, x);
         }
     }));
     await Promise.all(jobs);
@@ -404,6 +404,7 @@ function commitMessage(route, body, data) {
         case '/api/edit-draft': return `Writer: edit ${(b.ids || []).slice(0, 3).join(', ')}${(b.ids || []).length > 3 ? '…' : ''}`;
         case '/api/draft/rename': return `Writer: rename draft ${b.old} to ${b.new}`;
         case '/api/draft/export-flag': return `Writer: ${b.export ? 'export' : "don't export"} ${b.name}`;
+        case '/api/made': return `Writer: ${b.key} is ${b.human ? 'human made' : 'AI'}`;
         case '/api/draft/delete': return `Writer: remove draft ${b.name}`;
         default: return 'Writer: save changes';
     }
