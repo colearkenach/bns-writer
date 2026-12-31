@@ -1,11 +1,12 @@
-"""Pictures for Blood and Soil (the page's Images tab): leader portraits, flags and event images.
+"""Pictures for Blood and Soil (the page's Images tab): leader portraits, flags and super event images (ordinary events
+have had no picture since 30 Dec 2026).
 
 Drawn by ComfyUI with Z-Image Turbo, the model of the "Portrait - New Person" workflow (realistic, a few seconds a
 picture with the GPU to itself), at a size with the game's proportions, then shrunk to the size the game uses:
 
   Portrait  832x1120 -> 156x210, background removed (BiRefNet), like Art/CountryLeaders
   Flag      1200x800 -> 350x233 (3:2; also 5:3, 19:12 and 2:1), flat and edge to edge, like Art/CountryFlags
-  Event     1600x512 -> 750x240, a wide film still, like Art/Events and Art/SuperEvents
+  Event     1600x512 -> 750x240, a wide film still, like Art/SuperEvents
 
 Every picture is kept in <gallery_dir>/<Portraits|Flags|Events>/<leader or event>/ with its game-size version and a
 .json of its prompt and settings. "Put in the game" copies the game-size version into Assets/Resources/Art and points
@@ -90,8 +91,8 @@ DEFAULTS: dict = {
                          "solid flat colours, crisp sharp edges, no cloth, folds, pole, border, frame or shadow.",
         },
         "event": {
-            "label": "Event", "folder": "Events", "draw": [1600, 512], "game": [750, 240], "cutout": False,
-            "art": "Art/Events",
+            "label": "Super event", "folder": "Events", "draw": [1600, 512], "game": [750, 240], "cutout": False,
+            "art": "Art/SuperEvents",
             "style": "A wide cinematic still from a historical drama set in the 1960s, shot on faded colour film, "
                      "visible film grain, muted desaturated colours, natural dramatic light, wide panoramic "
                      "composition. No text, no captions, no borders, no watermark.",
@@ -541,10 +542,10 @@ def character(app, key: str) -> dict | None:
     return app.ws.ix.leaders.get(key) or app.images.art.fresh().others.get(key)
 
 
-def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", supers: str = "", who: str = "",
+def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", who: str = "",
             has_art: bool = False, prio: str = "", made: str = "") -> dict:
     """Leaders (portraits, flags) or events to draw for, with what they use now and whether they need art.
-    supers (events): "only" = super events only, "hide" = no super events. who (portraits): "leaders" = leaders only,
+    Events: super events only, as ordinary ones have no picture. who (portraits): "leaders" = leaders only,
     "others" = only the characters that aren't leaders. has_art: only the ones with a picture in the game (not a
     placeholder), all of them: the Game portrait... pickers. (They used to take the first 800 of all, which are the
     ones that need art first, and in Dec 2026 more than 800 portraits did: the pickers were empty.)
@@ -613,7 +614,7 @@ def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", sup
             # Under its country, and under the country it is shown to (as the Events tab lists them).
             if iso and event_iso(ix, eid, e) != iso and e.get("owner") != iso:
                 continue
-            if (supers == "only" and not e["super"]) or (supers == "hide" and e["super"]):
+            if not e["super"]:
                 continue
             cur = art.events.get(eid, {}).get("image", "")
             # The art report leaves out events a player never sees with a picture (decided by the AI, no options).
@@ -625,8 +626,7 @@ def targets(app, kind: str, iso: str = "", needs: bool = False, q: str = "", sup
                 continue
             row = rep_events.get(eid) or {}
             cname = event_country_name(ix, eid, e)
-            out.append({"key": eid, "name": e["title"] or eid, "sub": f"{eid} \u00b7 {'super event' if e['super'] else 'event'}"
-                                                                      + (f" \u00b7 {cname}" if cname else ""),
+            out.append({"key": eid, "name": e["title"] or eid, "sub": f"{eid}" + (f" \u00b7 {cname}" if cname else ""),
                         "need": need, "badge": "needs a picture" if need else ("" if shown else "never shown"),
                         "current": cur, "priority": row.get("Priority", ""), "super": e["super"]})
     if made in ("ai", "human"):
@@ -689,6 +689,8 @@ def target_info(app, kind: str, key: str) -> dict:
         e = ix.events.get(key)
         if not e:
             raise ValueError(f"no event {key}")
+        if not e["super"]:
+            raise ValueError(f"{key} isn't a super event: only super events have a picture")
         from project_index import turn_to_date
         row = rep_events.get(key) or {}
         cur = art.events.get(key, {}).get("image", "")
@@ -754,10 +756,7 @@ def _flag_file(cur: str, asset: str) -> str:
 
 
 def _event_file(eid: str, e: dict) -> str:
-    if e.get("super"):
-        return f"Art/SuperEvents/{eid}.png"
-    top = (e.get("folder") or "").split("/")[0]
-    return f"Art/Events/{top}/{eid}.png" if top else f"Art/Events/{eid}.png"
+    return f"Art/SuperEvents/{eid}.png"
 
 
 def _flag_shape(f: Path | None, icfg: dict) -> str:
@@ -2741,9 +2740,7 @@ def put_in_game(app, body: dict) -> dict:
         file_id = _sprite_file_id(meta_text)
     else:
         guid = uuid.uuid4().hex
-        supers = res / "Art" / "SuperEvents"
-        fallbacks = [art_dir] if kind != "event" else [supers] if info.get("super") else [art_dir, supers]
-        tpl = _template_meta(dest.parent, *fallbacks, res / "Art")
+        tpl = _template_meta(dest.parent, art_dir, res / "Art")
         meta.write_text(_GUID.sub(f"guid: {guid}", tpl, count=1), encoding="utf-8", newline="\n")
     # 2. The asset's field (a unified flag: its line in the Unified Names asset)
     changed_asset, b = (_point_unified_line(ws, asset, line["leader_guid"], guid, file_id, stamp) if line
@@ -2816,14 +2813,13 @@ def _point_unified_line(ws, asset: Path, leader_guid: str, guid: str, file_id: s
     return True, str(b)
 
 
-# Where the game keeps event pictures (Art/Events/<country>/..., Art/SuperEvents/...).
-EVENT_ART = ("Art/Events/", "Art/SuperEvents/")
+# Where the game keeps the super events' pictures.
+EVENT_ART = ("Art/SuperEvents/",)
 
 
 def event_art(app) -> dict:
-    """Every event and super event picture in the game, with the events that use each: the Images tab's Use a
-    picture the game has... (Dec 2026: an event could only get a picture by drawing one, even when another event's
-    picture fitted, such as the Pacific War's for Australia's America at War.)"""
+    """Every super event picture in the game, with the super events that use each: the Images tab's Use a picture the
+    game has..."""
     ix = app.ws.ix
     art = app.images.art.fresh()
     used: dict[str, list[str]] = {}
@@ -2833,14 +2829,14 @@ def event_art(app) -> dict:
     for rel in sorted(set(art.sprites.values()), key=str.lower):
         if not rel.startswith(EVENT_ART):
             continue
-        files.append({"file": rel, "super": rel.startswith("Art/SuperEvents/"),
+        files.append({"file": rel,
                       "used_by": [{"id": e, "title": (ix.events.get(e) or {}).get("title") or e}
                                   for e in sorted(used.get(rel, []))]})
     return {"files": files}
 
 
 def use_game_art(app, body: dict) -> dict:
-    """Points an event's image at a picture already in the game (Art/Events or Art/SuperEvents), which other events
+    """Points a super event's image at a picture already in the game (Art/SuperEvents), which other super events
     may use too. Only the event's asset changes (backed up to WriterDrafts/.history first); the picture is left as
     it is. A picture drawn for the event later is still saved under the event's own name (_event_file), so it never
     replaces the shared one."""
@@ -2856,6 +2852,8 @@ def use_game_art(app, body: dict) -> dict:
         raise ValueError(f"{rel} has no .meta yet: click into Unity once so it imports the picture, then try again")
     if target not in ws.ix.events:
         raise ValueError(f"no event {target}")
+    if not ws.ix.events[target]["super"]:
+        raise ValueError(f"{target} isn't a super event: only super events have a picture")
     asset = app.images.art.fresh(0).events.get(target, {}).get("asset")
     if not asset or not Path(asset).exists():
         raise ValueError(f"no asset file for {target}")

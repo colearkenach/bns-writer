@@ -634,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
         if what == "targets":
             APP.fresh()
             return self._json(IG.targets(APP, kind, q.get("iso", ""), q.get("needs") == "1", q.get("q", ""),
-                                         q.get("super", ""), q.get("who", ""), q.get("has_art") == "1",
+                                         q.get("who", ""), q.get("has_art") == "1",
                                          "".join(c for c in q.get("prio", "") if c in "1234"), q.get("made", "")))
         if what == "target":
             APP.fresh()
@@ -666,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
             files = sorted(f.name for f in d.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg"))
             return self._json({"folder": f"Art/{folder}", "files": files})
         if what == "event-art":
-            # Every event and super event picture in the game, with the events using each (Use a picture the game has...).
+            # Every super event picture in the game, with the super events using each (Use a picture the game has...).
             APP.fresh()
             return self._json(IG.event_art(APP))
         if what == "ref-file":
@@ -713,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
             APP.fresh()
             return self._json(IG.put_in_game(APP, body))
         if what == "use-art":
-            # Points an event at a picture already in the game (another event's or super event's).
+            # Points a super event at a picture already in the game (another super event's).
             APP.fresh()
             return self._json(IG.use_game_art(APP, body))
         if what == "start-comfy":

@@ -1,6 +1,6 @@
 """What in the game people made, and what AI made (Dec 2026).
 
-Pictures (portraits, flags, event pictures) and writing (scenes, paths' names and descriptions, events) all count as AI until they
+Pictures (portraits, flags, super event pictures) and writing (scenes, paths' names and descriptions, events) all count as AI until they
 are ticked Human Made. Only the ticked ones are kept, in WriterDrafts/human_made.json, the one file there that git doesn't ignore, so
 that the hosted page has it too.
 

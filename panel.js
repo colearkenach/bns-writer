@@ -3595,8 +3595,8 @@ export function mount(root, { baseUrl = '', hosted = null } = {}) {
             h('li', {}, h('b', { text: 'Export' }), ': ', h('b', { text: 'Publish to Unity' }), ' turns all ticked drafts into the project\u2019s own pipeline and runs BloodandSoil > Build Country Content (in the open editor, or in batch mode with Unity closed). ', h('b', { text: 'Export only' }), ' leaves the build to you. The build creates only assets that don\u2019t exist yet, so to rebuild one from a changed draft, delete its asset first.'),
             h('li', {}, h('b', { text: 'AI and Human Made' }), ': every picture, scene, path and event has an AI badge until you tick Human Made on it. The mark on a picture counts wherever the picture is used. Each list has a filter for the two.'),
             h('li', {}, 'New path scenes come out as developer notes; write them properly in Scenes afterwards.'),
-            h('li', {}, h('b', { text: 'Images' }), ': portraits, flags and event pictures, drawn by ComfyUI (Z-Image Turbo, the Portrait - New Person workflow\u2019s model) at the game\u2019s sizes: portraits 156\u00d7210 with the background removed, flags 350 wide (3:2 = 350\u00d7233; 5:3, 19:12 and 2:1 too), events 750\u00d7240. Pick a leader or event (the list starts with the ones that need art: placeholder portraits, events without a picture, and leaders who fly the same flag as their nation), write a direction or press ', h('b', { text: 'Write prompt with AI' }), ' (the chat model describes the person, flag or moment: the image model doesn\u2019t know names), then ', h('b', { text: 'Draw' }), '. Pictures are kept in LocalAI\\ComfyUI Output\\Blood and Soil. ', h('b', { text: 'Put in the game' }), ' saves the game-size version under Assets/Resources/Art and sets the leader\u2019s portrait or flag, or the event\u2019s picture, to it (both backed up to WriterDrafts/.history first).'),
-            h('li', {}, h('b', { text: 'Use a picture the game has…' }), ' (events): points the event at a picture already in the game, another event’s or super event’s, instead of drawing one. Filter by file name or by an event that uses it. Only the event changes; the other events keep the picture, and a picture drawn for this event later is saved under its own name, so it never replaces the shared one.'),
+            h('li', {}, h('b', { text: 'Images' }), ': portraits, flags and super event pictures, drawn by ComfyUI (Z-Image Turbo, the Portrait - New Person workflow\u2019s model) at the game\u2019s sizes: portraits 156\u00d7210 with the background removed, flags 350 wide (3:2 = 350\u00d7233; 5:3, 19:12 and 2:1 too), super events 750\u00d7240. Ordinary events have no picture. Pick a leader or super event (the list starts with the ones that need art: placeholder portraits, super events without a picture, and leaders who fly the same flag as their nation), write a direction or press ', h('b', { text: 'Write prompt with AI' }), ' (the chat model describes the person, flag or moment: the image model doesn\u2019t know names), then ', h('b', { text: 'Draw' }), '. Pictures are kept in LocalAI\\ComfyUI Output\\Blood and Soil. ', h('b', { text: 'Put in the game' }), ' saves the game-size version under Assets/Resources/Art and sets the leader\u2019s portrait or flag, or the event\u2019s picture, to it (both backed up to WriterDrafts/.history first).'),
+            h('li', {}, h('b', { text: 'Use a picture the game has…' }), ' (super events): points the event at a picture already in the game, another super event’s, instead of drawing one. Filter by file name or by an event that uses it. Only the event changes; the other events keep the picture, and a picture drawn for this event later is saved under its own name, so it never replaces the shared one.'),
             h('li', {}, h('b', { text: 'Portraits from reference pictures' }), ': upload (or drag in) image 1, a photo or painting of the person, and optionally image 2, an outfit, costume or style to borrow. They are drawn with Qwen-Image-Edit, as in your Portrait - From Reference workflow; the prompt is then an instruction that calls the pictures image 1 and image 2 ("The same man as in image 1, wearing the uniform from image 2. Keep his exact face."). Their portrait starts from the leader\u2019s current portrait; Game portrait\u2026 picks another leader\u2019s or character\u2019s portrait as image 1 (the person) or image 2 (an outfit or uniform to borrow), with Only leaders / Only non-leaders to narrow the list; As image 1 on a gallery picture keeps an invented face the same. On the left, Only leaders / Only non-leaders narrow the Portraits list the same way.'),
             h('li', {}, h('b', { text: 'Flags from reference pictures' }), ': image 1 is a flag to start from: Game flag\u2026 (any of the game\u2019s flags), Their flag (the one the leader flies now), an upload, or As image 1 on a gallery picture. Image 2, optional, is an emblem or flag to borrow from (Game flag\u2026 or an upload). Drawn with Qwen-Image-Edit; the Direction says only what to change ("put a golden eagle in the centre", "put the emblem from image 2 in the top left corner") and everything else in image 1 is kept.'))]),
         YT ? h('h3', { text: 'Writing a scene by hand' }) : null,
@@ -3737,11 +3737,11 @@ Option: Send the gendarmes.
     }
 
     // =============================== IMAGES ================================================
-    // Portraits, flags and event pictures, drawn by ComfyUI (image_gen.py) at the game's sizes.
+    // Portraits, flags and super event pictures, drawn by ComfyUI (image_gen.py) at the game's sizes.
     const im = { kind: store('im.kind') || 'portrait', target: null, info: null, status: null, timer: null, seq: -1, prompts: {} };
     const imQ = (o) => Object.entries(o).map(([k, v]) => `${k}=${encodeURIComponent(v ?? '')}`).join('&');
     im.kindBtns = {};
-    im.kindRow = h('div', { class: 'bw-seg' }, [['portrait', 'Portraits'], ['flag', 'Flags'], ['event', 'Events']].map(([k, l]) =>
+    im.kindRow = h('div', { class: 'bw-seg' }, [['portrait', 'Portraits'], ['flag', 'Flags'], ['event', 'Super Events']].map(([k, l]) =>
         (im.kindBtns[k] = h('button', { onclick: () => setImKind(k) }, l))));
     im.country = h('select', { onchange: () => { store('im.country', im.country.value); loadImTargets(); } });
     im.needs = h('input', { type: 'checkbox', onchange: () => { store('im.needs', im.needs.checked ? '1' : '0'); loadImTargets(); } });
@@ -3752,23 +3752,6 @@ Option: Send the gendarmes.
     im.count = h('div', { class: 'bw-sub', text: '' });
     im.list = h('div', { class: 'bw-list', style: 'max-height:52vh' });
 	
-    // Events: only super events, or none of them (ticking one unticks the other).
-    const superBox = (key, other) => {
-        const cb = h('input', { type: 'checkbox' });
-        cb.checked = store('im.super') === key;
-        cb.addEventListener('change', () => {
-            if (cb.checked) im[other].checked = false;
-            store('im.super', cb.checked ? key : '');
-            loadImTargets();
-        });
-        return cb;
-    };
-	
-    im.onlySuper = superBox('only', 'noSuper');
-    im.noSuper = superBox('hide', 'onlySuper');
-    im.superRow = h('div', { class: 'bw-row' },
-        h('label', { class: 'bw-row bw-sub' }, im.onlySuper, 'Only super events'),
-        h('label', { class: 'bw-row bw-sub' }, im.noSuper, 'No super events'));
     // Portraits: only leaders, or only the characters that aren't leaders (ticking one unticks the other).
     const whoBox = (key, other) => {
         const cb = h('input', { type: 'checkbox' });
@@ -3791,13 +3774,13 @@ Option: Send the gendarmes.
     im.prioField = field('Portrait', im.prio);
     im.made = madeFilter('im.made', 'Made by', () => loadImTargets());
     const imagesSide = h('div', { class: 'bw-col' }, im.kindRow, field('Country', im.country), im.prioField, im.made.el,
-        h('label', { class: 'bw-row bw-sub' }, im.needs, 'Only ones that still need art'), im.superRow, im.whoRow, im.search, im.count, im.list);
+        h('label', { class: 'bw-row bw-sub' }, im.needs, 'Only ones that still need art'), im.whoRow, im.search, im.count, im.list);
 
-    im.title = h('div', { style: 'font-size:16px;font-weight:600', text: 'Pick a leader or event on the left.' });
+    im.title = h('div', { style: 'font-size:16px;font-weight:600', text: 'Pick a leader or super event on the left.' });
     im.sub = h('div', { class: 'bw-sub' });
     im.current = h('div', { class: 'bw-imcur' });
     im.infoBox = h('div', { class: 'bw-info', style: 'display:none' });
-    // Events: Use a picture the game has... (another event's or super event's). Its own box, not in infoBox: the 15 s
+    // Super events: Use a picture the game has... (another super event's). Its own box, not in infoBox: the 15 s
     // status check rebuilds infoBox, which would close the picker while you type in it.
     im.useArt = h('div', { class: 'bw-col', style: 'display:none;gap:4px' });
     im.subject = h('textarea', { rows: 3, placeholder: 'What to draw, in your own words. For a portrait: how the person looks (age, face, hair, uniform). For a flag: colours, layout, emblem. For an event: the moment to show. Write prompt with AI fills in the rest from the game’s data.' });
@@ -4080,7 +4063,7 @@ Option: Send the gendarmes.
     async function imUploadRef(file, slot) {
         im.refFile.value = '';
         if (!file) return;
-        if (!im.target) return logTo(im.log, 'Pick a leader or event first.');
+        if (!im.target) return logTo(im.log, 'Pick a leader or super event first.');
         logTo(im.log, `Uploading ${file.name}…`);
         try {
             // Shrunk in the browser first (at most 1600 pixels), so it travels quickly, also from a phone.
@@ -4144,12 +4127,11 @@ Option: Send the gendarmes.
         try {
             const by = im.made.value, needs = im.needs.checked && !by;      // one that still needs art has no picture anybody made
             im.needs.disabled = !!by;
-            const supers = im.kind !== 'event' ? '' : im.onlySuper.checked ? 'only' : im.noSuper.checked ? 'hide' : '';
             const who = im.kind !== 'portrait' ? '' : im.onlyLeaders.checked ? 'leaders' : im.onlyOthers.checked ? 'others' : '';
-            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: needs ? '1' : '0', q: im.search.value, super: supers, who, prio: im.kind === 'portrait' && !by ? im.prio.value : '', made: by }));
+            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: needs ? '1' : '0', q: im.search.value, who, prio: im.kind === 'portrait' && !by ? im.prio.value : '', made: by }));
             if (seq !== im.listSeq) return;
             const what = { portrait: who === 'leaders' ? 'leaders' : who === 'others' ? 'non-leader characters' : 'characters', flag: 'flags (leaders’ and unified countries’)',
-                event: supers === 'only' ? 'super events' : supers === 'hide' ? 'events (no super events)' : 'events' }[im.kind];
+                event: 'super events' }[im.kind];
             im.count.textContent = `${r.total} ${what}${needs ? ' that need art' : by ? `, ${MADE_WORDS[by]}` : ''}${r.total > r.targets.length ? ` (first ${r.targets.length} shown; pick a country or search)` : ''}`;
             im.list.replaceChildren(...r.targets.map(t => h('div', { class: 'bw-item' + (t.key === im.target ? ' on' : ''), title: t.sub, onclick: () => openImTarget(t.key) },
                 h('span', { class: 'nm grow', style: 'color:var(--text)' }, t.name, realMark(t.real)),
@@ -4168,7 +4150,7 @@ Option: Send the gendarmes.
     function showImTarget() {
         const i = im.info;
         if (!i) {
-            im.title.textContent = 'Pick a leader or event on the left.';
+            im.title.textContent = 'Pick a leader or super event on the left.';
             im.sub.textContent = '';
             im.current.replaceChildren();
             im.infoBox.style.display = 'none';
@@ -4185,7 +4167,7 @@ Option: Send the gendarmes.
         const ideo = !i.ideology ? base
             : base && base.toLowerCase() !== i.ideology.toLowerCase() ? `${i.ideology} (${base})` : i.ideology;
         im.sub.textContent = i.kind === 'event'
-            ? [i.key, i.super ? 'super event' : 'event', i.country || 'no one country', i.shown_to ? `shown to ${i.shown_to}` : '', i.date].filter(Boolean).join(' · ')
+            ? [i.key, 'super event', i.country || 'no one country', i.shown_to ? `shown to ${i.shown_to}` : '', i.date].filter(Boolean).join(' · ')
             : `${i.key} · ${i.country}${ideo ? ' · ' + ideo : ''}${i.role ? ' · ' + i.role : ''}`;
         const cur = i.current && i.current_exists
             ? h('img', { src: `${baseUrl}/api/images/current?` + imQ({ file: i.current }), alt: i.current, class: 'bw-checker' })
@@ -4233,9 +4215,9 @@ Option: Send the gendarmes.
         imSizeNote();
     }
 
-    // Use a picture the game has... (events): points the event at another event's or super event's picture instead
+    // Use a picture the game has... (super events): points the event at another super event's picture instead
     // of drawing one. Rebuilt only when the event, its picture or the open picker changes (showImTarget runs every 15 s).
-    const shortArt = f => f.replace(/^Art\/(Super)?Events\//, '').replace(/\.(png|jpe?g)$/i, '');
+    const shortArt = f => f.replace(/^Art\/SuperEvents\//, '').replace(/\.(png|jpe?g)$/i, '');
     function imRenderUseArt() {
         const i = im.info;
         const show = !!i && i.kind === 'event' && im.kind === 'event';
@@ -4253,7 +4235,7 @@ Option: Send the gendarmes.
             h('div', { class: 'bw-row', style: 'flex-wrap:wrap' },
                 h('button', { class: 'bw-btn small' + (im.artPick ? ' on' : ''), onclick: imToggleArtPick,
                     title: 'Point this event at a picture the game already has, instead of drawing one' }, 'Use a picture the game has…'),
-                h('span', { class: 'bw-sub', text: 'Another event’s or super event’s picture: both events then show it.' })),
+                h('span', { class: 'bw-sub', text: 'Another super event’s picture: both then show it.' })),
             im.artPick ? im.artPick.el : '');
         if (im.artPick) im.artPick.focus();
     }
@@ -4267,15 +4249,12 @@ Option: Send the gendarmes.
         const items = files.map(f => {
             const by = f.used_by.filter(u => u.id !== im.target).map(u => u.title);
             const mine = f.file === im.info?.current;
-            return { value: f.file, label: shortArt(f.file), super: f.super, usedBy: by,
+            return { value: f.file, label: shortArt(f.file), usedBy: by,
                 text: `${shortArt(f.file)} · ${mine ? 'this event’s picture now' + (by.length ? ', also ' : '') : ''}${by.length ? by.join(', ') : mine ? '' : 'no event uses it'}` };
         });
         im.artPick = rowPicker({
             items, onClose: () => { im.artPick = null; imRenderUseArt(); },
-            placeholder: `Filter the game’s ${items.length} event pictures by file name or by an event that uses it…`,
-            toggles: { value: store('im.artWhich') || '', onChange: v => store('im.artWhich', v),
-                options: [{ value: 'super', label: 'Only super event pictures', test: it => it.super },
-                    { value: 'events', label: 'Only event pictures', test: it => !it.super }] },
+            placeholder: `Filter the game’s ${items.length} super event pictures by file name or by an event that uses it…`,
             onPick: imUseArt,
         });
         imRenderUseArt();
@@ -4376,7 +4355,7 @@ Option: Send the gendarmes.
     }
 
     async function imPrompt(ai) {
-        if (!im.target) return logTo(im.log, 'Pick a leader or event first.');
+        if (!im.target) return logTo(im.log, 'Pick a leader or super event first.');
         im.aiBtn.disabled = im.quickBtn.disabled = true;
         logTo(im.log, ai ? 'The chat AI is writing the prompt…' : 'Building a quick prompt…');
         try {
@@ -4398,7 +4377,7 @@ Option: Send the gendarmes.
     }
 
     async function imDraw() {
-        if (!im.target) return logTo(im.log, 'Pick a leader or event first.');
+        if (!im.target) return logTo(im.log, 'Pick a leader or super event first.');
         if (!im.prompt.value.trim()) await imPrompt(false);
         try {
             await call('/api/images/draw', {
@@ -4499,7 +4478,7 @@ Option: Send the gendarmes.
         const i = im.info;
         const where = 'Assets/Resources/' + i.target_file;
         const replacing = i.current && i.current === i.target_file ? ` It replaces the picture there now (backed up first).` : '';
-        const what = { portrait: 'portrait', flag: 'flag', event: 'event picture' }[i.kind];
+        const what = { portrait: 'portrait', flag: 'flag', event: 'super event picture' }[i.kind];
         if (!confirm(`Put this ${what} in the game?\n\nIt is saved as ${where} and ${i.name}’s ${what} is set to it.${replacing}\nThe asset is backed up to WriterDrafts/.history first.`)) return;
         try {
             logTo(im.log, `Putting it in the game (${where})…`);
@@ -4584,7 +4563,6 @@ Option: Send the gendarmes.
         portrait_ref: 'Only what to change, e.g. "Change only his clothes to the uniform from image 2" or "give him round glasses". Image 1 decides the face, age, hair and expression unless you ask to change them; a change is drawn on a sharp redraw of image 1 (two passes). Leave it empty for a sharp colour photograph of image 1 as it is. Write prompt with AI changes only what you ask for here (say "clothes that fit his role" to have it pick them).',
     };
     function imKindUi() {
-        im.superRow.style.display = im.kind === 'event' ? '' : 'none';
         im.whoRow.style.display = im.kind === 'portrait' ? '' : 'none';
         im.prioField.style.display = im.kind === 'portrait' ? '' : 'none';
         im.shapeField.style.display = im.kind === 'flag' ? '' : 'none';
