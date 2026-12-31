@@ -4,9 +4,9 @@
 // read from GitHub; every Save is a commit to your own branch (writer/<your login>), and Send for review opens a pull
 // request for Cole. This file signs in, shows progress, and hands the writer's page (panel.js, the same file the local
 // writer uses) a `hosted` object: call() runs a request in the worker, artUrl() shows the game's pictures.
-import { mount } from './panel.js?v=fb0cbdaaca';
+import { mount } from './panel.js?v=763f6548ac';
 
-const CONFIG = { owner: 'colearkenach', repo: 'BloodandSoil', base: 'main', api: 'https://api.github.com', gate: 'https://writer-gatekeeper.write-game.workers.dev', version: 'fb0cbdaaca' };
+const CONFIG = { owner: 'colearkenach', repo: 'BloodandSoil', base: 'main', api: 'https://api.github.com', gate: 'https://writer-gatekeeper.write-game.workers.dev', version: '763f6548ac' };
 const TOKEN_KEY = 'bns.hosted.token';
 const app = document.getElementById('app');
 
