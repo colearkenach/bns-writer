@@ -274,6 +274,21 @@ function writeProject(files, texts) {
     }
 }
 
+// Flags and Human Made ticks that the game's repository doesn't have yet (made by pages/make_extra.py; may be missing).
+let extra = { marks: null, pictures: {} };
+async function loadExtra() {
+    try {
+        const r = await fetch(`extra/extra.json?v=${encodeURIComponent(cfg.version || '')}`);
+        if (r.ok) extra = await r.json();
+    } catch { /* the page works without it */ }
+}
+const MARKS = 'WriterDrafts/human_made.json';
+function putExtraMarks() {
+    if (!extra.marks || S.files.has(MARKS)) return;            // GitHub's own list wins as soon as there is one
+    py.FS.mkdirTree(`${ROOT}/WriterDrafts`);
+    py.FS.writeFile(`${ROOT}/${MARKS}`, JSON.stringify(extra.marks, null, 1));
+}
+
 async function startPython() {
     progress('Starting Python in the browser…', 0, 0);
     importScripts(PYODIDE + 'pyodide.js');
@@ -308,14 +323,17 @@ const OPS = {
 
     async load() {
         const pyReady = startPython();
+        const extraReady = loadExtra();
         progress('Asking GitHub for the project…', 0, 0);
         await refInfo();
         const { files, tree: treeSha } = await listFiles(S.head);
         S.tree = treeSha;
         const texts = await fetchTexts([...new Set(files.map(f => f.oid))]);
         await pyReady;
+        await extraReady;
         progress('Putting the files in place…', 0, 0);
         writeProject(files, texts);
+        putExtraMarks();
         progress('Reading the paths, events and scenes (about half a minute)…', 0, 0);
         const counts = pyJson("import json, hosted_api\njson.dumps(hosted_api.setup('/project'))");
         return { counts, branch: S.branch, exists: S.exists, loadedFrom: S.loadedFrom, files: files.length };
@@ -380,6 +398,11 @@ const OPS = {
     async image(path) {
         const oid = S.art.get(path);
         if (!oid) return null;
+        const x = extra.pictures[path];
+        if (x && x.was === oid) {
+            const r = await fetch(`extra/${x.file}`);
+            if (r.ok) return await r.arrayBuffer();
+        }
         const key = `https://bns-art.invalid/${oid}`;
         let cache = null;
         try { cache = await caches.open('bns-writer-art'); } catch { /* no Cache API */ }
