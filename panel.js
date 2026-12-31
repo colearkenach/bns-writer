@@ -4128,7 +4128,8 @@ Option: Send the gendarmes.
             const by = im.made.value, needs = im.needs.checked && !by;      // one that still needs art has no picture anybody made
             im.needs.disabled = !!by;
             const who = im.kind !== 'portrait' ? '' : im.onlyLeaders.checked ? 'leaders' : im.onlyOthers.checked ? 'others' : '';
-            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: needs ? '1' : '0', q: im.search.value, who, prio: im.kind === 'portrait' && !by ? im.prio.value : '', made: by }));
+            // super: a helper started before the list was super events only (Dec 2026) still lists every event unless told so.
+            const r = await call('/api/images/targets?' + imQ({ kind: im.kind, iso: im.country.value, needs: needs ? '1' : '0', q: im.search.value, super: im.kind === 'event' ? 'only' : '', who, prio: im.kind === 'portrait' && !by ? im.prio.value : '', made: by }));
             if (seq !== im.listSeq) return;
             const what = { portrait: who === 'leaders' ? 'leaders' : who === 'others' ? 'non-leader characters' : 'characters', flag: 'flags (leaders’ and unified countries’)',
                 event: 'super events' }[im.kind];
